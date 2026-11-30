@@ -1,0 +1,29 @@
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --release
+      - name: Build DLL
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hachimi_longshot
+          path: target/release/hachimi_longshot.dll
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/hachimi_longshot.dll
+          body_path: .github/release-notes.md

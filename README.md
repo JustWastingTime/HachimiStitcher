@@ -24,7 +24,7 @@ or the game's developers.
   (`SendInput`), only while the game window is focused. To close Hachimi's menu it posts Hachimi's own
   menu key, which Hachimi handles itself and doesn't pass to the game. The F8 manual mode sends no input.
 - **Files it writes:** `longshot.cfg` (settings) in Hachimi's folder, and PNGs in
-  `%USERPROFILE%\Pictures\Long Screenshots`.
+  `%USERPROFILE%\Pictures\Long Screenshots` or the save folder you pick in Settings.
 
 ## Install
 
@@ -54,7 +54,9 @@ Details:
 - **Open screenshots folder** opens the output folder.
 - Hotkeys in game: **F9** takes a screenshot the same way as the button, from wherever the mouse points
   (press again to stop early). **F8** starts and stops a capture where you scroll yourself.
-- **Settings**: scroll point, wheel notches per step, wait time per step, manual capture interval.
+- **Settings**: save folder, scroll point, wheel notches per step, wait time per step, manual capture
+  interval. The save folder accepts any path, including variables like `%USERPROFILE%\Desktop`; leave it
+  empty (or click **Use default folder**) for `Pictures\Long Screenshots`. The folder is created if needed.
 
 ## How it works
 

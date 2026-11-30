@@ -51,6 +51,7 @@ struct Api {
     separator: unsafe extern "C" fn(ui: *mut c_void) -> bool,
     checkbox: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut bool) -> bool,
     slider_u32: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut u32, min: u32, max: u32) -> bool,
+    text_edit: unsafe extern "C" fn(ui: *mut c_void, buffer: *mut c_char, buffer_len: usize) -> bool,
 }
 
 static API: OnceLock<Api> = OnceLock::new();
@@ -87,6 +88,7 @@ unsafe fn load_api(g: GetApiFn) -> Option<Api> {
         separator: sym!(g, c"gui_ui_separator"),
         checkbox: sym!(g, c"gui_ui_checkbox"),
         slider_u32: sym!(g, c"gui_ui_slider_u32"),
+        text_edit: sym!(g, c"gui_ui_text_edit_singleline"),
     })
 }
 
@@ -112,8 +114,36 @@ fn hachimi_dir() -> PathBuf {
     PathBuf::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-/// Where screenshots go: Pictures\Long Screenshots, else Hachimi's folder.
-fn output_dir() -> PathBuf {
+/// Where screenshots go: the folder chosen in Settings, else the default.
+fn output_dir(s: &Settings) -> PathBuf {
+    let custom = s.save_dir.trim().trim_matches('"');
+    if custom.is_empty() {
+        default_output_dir()
+    } else {
+        PathBuf::from(expand_env(custom))
+    }
+}
+
+/// Expand `%NAME%` environment variables, e.g. `%USERPROFILE%\Desktop`.
+fn expand_env(path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some(start) = rest.find('%') {
+        let Some(len) = rest[start + 1..].find('%') else { break };
+        let name = &rest[start + 1..start + 1 + len];
+        out.push_str(&rest[..start]);
+        match std::env::var(name) {
+            Ok(v) if !name.is_empty() => out.push_str(&v),
+            _ => out.push_str(&rest[start..start + len + 2]),
+        }
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pictures\Long Screenshots, else Hachimi's folder.
+fn default_output_dir() -> PathBuf {
     match std::env::var_os("USERPROFILE") {
         Some(home) if PathBuf::from(&home).join("Pictures").is_dir() => {
             PathBuf::from(home).join("Pictures").join("Long Screenshots")
@@ -136,7 +166,11 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, _version: i32) -> InitResul
         }
         (api.register_menu_section)(Some(on_menu), std::ptr::null_mut());
     }
-    STATE.lock().unwrap().settings = Settings::load();
+    {
+        let mut st = STATE.lock().unwrap();
+        st.settings = Settings::load();
+        st.dir_bufs[0] = to_buf(&st.settings.save_dir);
+    }
     log_info("Long screenshot plugin loaded. F8: manual capture, F9: auto-scroll capture.");
     InitResult::Ok
 }
@@ -151,11 +185,35 @@ struct Settings {
     wheel_notches: u32,
     settle_ms: u32,
     manual_interval_ms: u32,
+    /// Save folder; empty means the default (Pictures\Long Screenshots).
+    save_dir: String,
+}
+
+const DIR_BUF_LEN: usize = 520;
+
+fn to_buf(s: &str) -> [u8; DIR_BUF_LEN] {
+    let mut b = [0u8; DIR_BUF_LEN];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(DIR_BUF_LEN - 1);
+    b[..n].copy_from_slice(&bytes[..n]);
+    b
+}
+
+fn from_buf(b: &[u8; DIR_BUF_LEN]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(DIR_BUF_LEN);
+    String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { scroll_x_pct: 29, scroll_y_pct: 65, wheel_notches: 2, settle_ms: 400, manual_interval_ms: 120 }
+        Self {
+            scroll_x_pct: 29,
+            scroll_y_pct: 65,
+            wheel_notches: 2,
+            settle_ms: 400,
+            manual_interval_ms: 120,
+            save_dir: String::new(),
+        }
     }
 }
 
@@ -175,6 +233,7 @@ impl Settings {
                     "scroll_y_pct" => s.scroll_y_pct = v.parse().unwrap_or(s.scroll_y_pct).clamp(1, 99),
                     "wheel_notches" => s.wheel_notches = v.parse().unwrap_or(s.wheel_notches).clamp(1, 10),
                     "settle_ms" => s.settle_ms = v.parse().unwrap_or(s.settle_ms).clamp(100, 2000),
+                    "save_dir" => s.save_dir = v.to_string(),
                     "manual_interval_ms" => {
                         s.manual_interval_ms = v.parse().unwrap_or(s.manual_interval_ms).clamp(50, 1000)
                     }
@@ -187,8 +246,13 @@ impl Settings {
 
     fn save(&self) {
         let text = format!(
-            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\n",
-            self.scroll_x_pct, self.scroll_y_pct, self.wheel_notches, self.settle_ms, self.manual_interval_ms
+            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nsave_dir={}\n",
+            self.scroll_x_pct,
+            self.scroll_y_pct,
+            self.wheel_notches,
+            self.settle_ms,
+            self.manual_interval_ms,
+            self.save_dir.replace(['\r', '\n'], "")
         );
         let _ = std::fs::write(Self::path(), text);
     }
@@ -223,10 +287,22 @@ struct State {
     /// Game window seen in the last present call.
     hwnd: isize,
     show_settings: bool,
+    /// Text box contents for the save folder (two, so "Use default" can reset the box).
+    dir_bufs: [[u8; DIR_BUF_LEN]; 2],
+    dir_idx: usize,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    settings: Settings { scroll_x_pct: 29, scroll_y_pct: 65, wheel_notches: 2, settle_ms: 400, manual_interval_ms: 120 },
+    settings: Settings {
+        scroll_x_pct: 29,
+        scroll_y_pct: 65,
+        wheel_notches: 2,
+        settle_ms: 400,
+        manual_interval_ms: 120,
+        save_dir: String::new(),
+    },
+    dir_bufs: [[0; DIR_BUF_LEN]; 2],
+    dir_idx: 0,
     hwnd: 0,
     show_settings: false,
     mode: Mode::Idle,
@@ -271,7 +347,7 @@ impl State {
                 }
             }
         }
-        let out = output_dir();
+        let out = output_dir(&self.settings);
         self.session = Some(Session::start(out, timestamp()));
         let now = Instant::now();
         self.mode = match kind {
@@ -529,7 +605,7 @@ unsafe fn draw_menu(ui: *mut c_void) {
         (a.small)(ui, cs(&st.status).as_ptr());
     }
     if (a.button)(ui, c"Open screenshots folder".as_ptr()) {
-        open_folder(&output_dir());
+        open_folder(&output_dir(&st.settings));
     }
 
     let mut show = st.show_settings;
@@ -543,6 +619,23 @@ unsafe fn draw_menu(ui: *mut c_void) {
         changed |= (a.slider_u32)(ui, c"Wheel notches per step".as_ptr(), &mut s.wheel_notches, 1, 10);
         changed |= (a.slider_u32)(ui, c"Wait after each step (ms)".as_ptr(), &mut s.settle_ms, 100, 2000);
         changed |= (a.slider_u32)(ui, c"Manual capture interval (ms)".as_ptr(), &mut s.manual_interval_ms, 50, 1000);
+        (a.label)(ui, c"Save folder (leave empty for Pictures\\Long Screenshots):".as_ptr());
+        // Hachimi keys the text box's state on the buffer's address, so edit the
+        // buffer in place (it lives in the static state and never moves).
+        let idx = st.dir_idx;
+        let ptr = st.dir_bufs[idx].as_mut_ptr() as *mut c_char;
+        if (a.text_edit)(ui, ptr, DIR_BUF_LEN) {
+            s.save_dir = from_buf(&st.dir_bufs[idx]).trim().to_string();
+            changed = true;
+        }
+        if !s.save_dir.is_empty() && (a.button)(ui, c"Use default folder".as_ptr()) {
+            s.save_dir.clear();
+            // Switch to the other buffer so the text box starts fresh (empty).
+            st.dir_idx ^= 1;
+            let other = st.dir_idx;
+            st.dir_bufs[other] = [0; DIR_BUF_LEN];
+            changed = true;
+        }
         if changed {
             s.save();
             st.settings = s;
@@ -551,7 +644,7 @@ unsafe fn draw_menu(ui: *mut c_void) {
             ui,
             cs(&format!(
                 "Hotkeys in game: F9 = take screenshot (auto-scroll from where the mouse points), F8 = start/stop capture while you scroll yourself. Saved to {}",
-                output_dir().display()
+                output_dir(&st.settings).display()
             ))
             .as_ptr(),
         );

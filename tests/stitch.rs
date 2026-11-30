@@ -273,5 +273,79 @@ fn long_synthetic_list_on_real_background() {
     let page = make_cards(578, 6000, 3);
     let mut rng = Rng(11);
     let steps: Vec<isize> = (0..200).map(|_| match rng.range(0, 6) { 0 => 0, 1 => -(rng.range(1, 20) as isize), _ => rng.range(20, 180) as isize }).collect();
+    let mut steps = steps;
+    steps.extend([400, 0, 0]); // finish at rest at the end of the list
     scroll_run(&bg, &page, VX, VY, VH, &steps, None);
+}
+
+
+// ---------- end-of-list bounce and moving background (bug report from a tester) ----------
+
+/// Like `render`, but the list may be pulled past its end (elastic overscroll):
+/// rows beyond the page show the list's empty background.
+fn render_elastic(bg: &Img, page: &Img, vx: usize, vy: usize, vh: usize, scroll: isize, noise: &mut Rng) -> Frame {
+    let mut px = bg.px.clone();
+    let blank = page.row(page.h - 1)[..4].to_vec();
+    for y in 0..vh {
+        let d = ((vy + y) * bg.w + vx) * 4;
+        let src = scroll + y as isize;
+        if src >= 0 && (src as usize) < page.h {
+            px[d..d + page.w * 4].copy_from_slice(page.row(src as usize));
+        } else {
+            for x in 0..page.w {
+                px[d + x * 4..d + x * 4 + 4].copy_from_slice(&blank);
+            }
+        }
+    }
+    for p in px.chunks_exact_mut(4) {
+        p[0] = p[0].saturating_add((noise.next() % 3) as u8);
+        p[3] = 255;
+    }
+    Frame::new(bg.w, bg.h, px)
+}
+
+/// Vertically drifting stripes (like a scrolling home-screen backdrop) in a band.
+fn drift(frame: &mut Frame, t: usize, y0: usize, y1: usize, x0: usize, x1: usize) {
+    for y in y0..y1 {
+        let band = ((y + t * 7) / 12) % 2 == 0;
+        for x in x0..x1 {
+            let i = (y * frame.width + x) * 4;
+            let v = if band ^ (((x / 40) % 2) == 0) { 60 } else { 0 };
+            for c in 0..3 {
+                frame.rgba[i + c] = frame.rgba[i + c].saturating_sub(v);
+            }
+        }
+    }
+}
+
+/// Scrolls with an elastic bounce past the end, a shining Close button and a
+/// moving backdrop under and beside the dialog. The last rows must appear once
+/// and the Close button must be at the bottom.
+#[test]
+fn inspiration_bounce_and_moving_backdrop() {
+    let (bg, _) = fixtures();
+    let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let page = Img::load(&format!("{d}inspiration_page.png"));
+    let max = (page.h - VH) as isize;
+    let mut positions: Vec<isize> = (0..).map(|k| k * 56).take_while(|&p| p < max).collect();
+    // Hit the end, overshoot, spring back with intermediate frames, then rest.
+    positions.extend([max, max + 38, max + 22, max + 9, max + 2, max, max, max, max]);
+    let mut noise = Rng(5);
+    let mut c = Collector::new(500);
+    for (t, &p) in positions.iter().enumerate() {
+        let mut f = render_elastic(&bg, &page, VX, VY, VH, p, &mut noise);
+        animate(&mut f, t, 430, 680, 960, 1035);
+        drift(&mut f, t, 1040, 1080, 0, bg.w);
+        drift(&mut f, t, 0, 1080, 0, 150);
+        drift(&mut f, t, 0, 1080, 960, 1100);
+        c.push(f);
+    }
+    let out = c.finish(100_000).expect("stitched");
+    assert!(out.scrolled);
+    if let Ok(p) = std::env::var("SAVE_BOUNCE") {
+        hachimi_longshot::stitch::encode_png(&out.image, std::path::Path::new(&p)).unwrap();
+    }
+    let max = max as usize;
+    assert_contains_page(&out.image, &page, VY, max, VH);
+    assert_eq!(out.image.height, bg.h + max, "output height (rows duplicated or missing)");
 }

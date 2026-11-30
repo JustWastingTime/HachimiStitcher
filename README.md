@@ -69,6 +69,8 @@ Details:
 4. **Compose.** The output is cropped to the list plus a small margin. Everything above the list (title,
    stats, tabs) comes from the first frame and everything below (Close button) from the last. Each list
    row is taken from the frame where it sat nearest the middle of the list. Height is capped at 60,000 px.
+5. **Ends.** Lists spring a little past their end and back. Frames caught mid-bounce show empty space,
+   so the final resting frame defines where the list ends.
 
 ## Limits
 
@@ -97,7 +99,8 @@ cargo test --release
 
 The stitching tests run on any OS. They replay real game screens (`tests/data`) scrolled in wheel steps,
 uneven manual steps and with a bounce, plus race results with an animated banner and the Inspiration tab
-with an animated Close button. Every list row of the output is checked against the real list.
+with an animated Close button, and an end-of-list bounce with a moving backdrop. Every list row of
+the output is checked against the real list.
 
 ## Credits
 

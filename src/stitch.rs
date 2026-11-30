@@ -25,6 +25,8 @@ const MOTION_ROW_CHANGED: f32 = 4.0;
 const MOTION_ROW_MATCH: f32 = 5.0;
 /// ...and is at least this much worse at neighbouring shifts.
 const MOTION_DISTINCT: f32 = 6.0;
+/// A row whose signature varies less than this across its width counts as empty.
+const BLANK_ROW_RANGE: f32 = 10.0;
 /// Mean cell difference inside the scroll rectangle below which a frame counts as "not moved".
 const STILL_THRESHOLD: f32 = 1.5;
 /// Downsampling factor used for the coarse shift search.
@@ -285,6 +287,8 @@ pub struct Collector {
     motion: Vec<bool>,
     votes: Vec<u32>,
     motion_pairs: u32,
+    /// Most recent frame judged "not moved"; used as the true resting end.
+    latest: Option<Analysed>,
     pub gaps: usize,
 }
 
@@ -303,6 +307,7 @@ impl Collector {
             motion: Vec::new(),
             votes: Vec::new(),
             motion_pairs: 0,
+            latest: None,
             gaps: 0,
         }
     }
@@ -431,6 +436,7 @@ impl Collector {
 
     pub fn push(&mut self, frame: Frame) -> PushResult {
         let new = Analysed::new(frame);
+        self.latest = None;
         if self.kept.is_empty() {
             self.grid_w = new.frame.width / CELL;
             self.grid_h = new.frame.height / CELL;
@@ -460,9 +466,11 @@ impl Collector {
         self.prev_grid = new.grid.clone();
         let Some(rect) = region else {
             // Only small things animated; nothing is scrolling yet.
+            self.latest = Some(new);
             return PushResult::Still;
         };
         if still {
+            self.latest = Some(new);
             return PushResult::Still;
         }
 
@@ -487,7 +495,8 @@ impl Collector {
         }
         if shift.is_good() {
             if shift.dy == 0 {
-                return PushResult::Still;
+                self.latest = Some(new);
+            return PushResult::Still;
             }
             if shift.dy.unsigned_abs() >= rect.height() / 2 {
                 return self.keep(new);
@@ -535,6 +544,21 @@ impl Collector {
                 self.kept.push(p);
             }
         }
+        // The capture usually ends on frames judged "not moved" that are
+        // dropped, but small moves at the very end still count: always end on
+        // the final resting frame.
+        if let (Some(latest), Some(rect)) = (self.latest.take(), self.region()) {
+            let last = self.kept.last().unwrap();
+            let s = estimate_shift(
+                &last.signature(rect.left, rect.right),
+                &latest.signature(rect.left, rect.right),
+                rect.top,
+                rect.bottom,
+            );
+            if s.is_good() && s.dy != 0 && self.kept.len() < self.max_frames {
+                self.kept.push(latest);
+            }
+        }
         let rect = match self.region() {
             Some(r) if self.kept.len() >= 2 => r,
             _ => {
@@ -555,8 +579,37 @@ impl Collector {
             }
             offsets.push(offsets.last().unwrap() + dy);
         }
+        // Elastic bounce: lists spring a little past their end (or start) and
+        // back. Frames caught mid-bounce show empty space that isn't part of
+        // the list, so the resting first/last frames define the ends.
+        let rh = rect.height() as isize;
+        let (first_off, last_off) = (offsets[0], *offsets.last().unwrap());
+        let (min_off, max_off) = (*offsets.iter().min().unwrap(), *offsets.iter().max().unwrap());
+        // Only clip when the extra area is empty, so scrolling back on purpose keeps its content.
+        let blank = |k: usize, from: isize, to: isize| -> bool {
+            (from.max(0)..to.min(rh)).all(|local| {
+                let row = sigs[k].row(rect.top + local as usize);
+                let (mn, mx) = row.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+                mx - mn < BLANK_ROW_RANGE
+            })
+        };
+        let k_max = offsets.iter().position(|&o| o == max_off).unwrap();
+        let k_min = offsets.iter().position(|&o| o == min_off).unwrap();
+        let hi = if max_off > last_off && max_off - last_off <= rh / 4 && blank(k_max, last_off + rh - max_off, rh) {
+            last_off
+        } else {
+            max_off
+        };
+        let lo = if min_off < first_off && first_off - min_off <= rh / 4 && blank(k_min, 0, first_off - min_off) {
+            first_off
+        } else {
+            min_off
+        };
+        if std::env::var_os("LONGSHOT_DEBUG").is_some() {
+            eprintln!("offsets {offsets:?} clip to [{lo}, {hi}]");
+        }
         let frames: Vec<Frame> = self.kept.into_iter().map(|k| k.frame).collect();
-        Some(composite(&frames, &offsets, rect, max_height))
+        Some(composite(&frames, &offsets, rect, max_height, lo, hi))
     }
 }
 
@@ -571,7 +624,7 @@ pub struct Stitched {
 /// rectangle plus a small margin. For each output row, use the frame where
 /// that row sat closest to the middle of the rectangle, which avoids edge
 /// fades. Rows above come from the first frame, rows below from the last.
-fn composite(frames: &[Frame], offsets: &[isize], rect: Rect, max_height: usize) -> Stitched {
+fn composite(frames: &[Frame], offsets: &[isize], rect: Rect, max_height: usize, min_y: isize, max_y: isize) -> Stitched {
     let first = &frames[0];
     let last = frames.last().unwrap();
     let (w, h) = (first.width, first.height);
@@ -581,8 +634,6 @@ fn composite(frames: &[Frame], offsets: &[isize], rect: Rect, max_height: usize)
     let out_w = x1 - x0;
 
     let rh = rect.height() as isize;
-    let min_y = *offsets.iter().min().unwrap();
-    let max_y = *offsets.iter().max().unwrap();
     let content = (max_y - min_y + rh) as usize;
     let header = rect.top;
     let footer = h - rect.bottom;

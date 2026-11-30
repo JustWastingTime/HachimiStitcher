@@ -1,0 +1,111 @@
+# Hachimi Stitcher
+
+A long (scrolling) screenshot plugin for Hachimi Edge on Windows.
+Click one button and it scrolls a list in the game, captures it and stitches everything into one tall PNG:
+skill lists, the Inspiration tab, race results and similar screens.
+
+<img src="docs/example_skills.png" width="320" alt="Example: a full skill list stitched into one image">
+
+## Disclaimer
+
+Hachimi itself modifies the game client and is against the game's Terms of Service. Using Hachimi or any
+of its plugins, including this one, is at your own risk. This project is not affiliated with Hachimi Edge
+or the game's developers.
+
+## What it does (and doesn't do)
+
+- **Only reads frames.** Hachimi already hooks DirectX `Present` to draw its own menu, and it lets plugins
+  register a callback there. This plugin uses that callback to copy the finished frame, the same way a
+  screen recorder would.
+- **Adds no hooks.** It installs no hooks of its own, never calls game (il2cpp) code, and never reads or
+  writes game memory or game files. Hachimi's menu is drawn after the callback, so it never shows up in
+  captures.
+- **Auto-scroll sends normal mouse input.** Scrolling uses ordinary Windows mouse-wheel input
+  (`SendInput`), only while the game window is focused. To close Hachimi's menu it posts Hachimi's own
+  menu key, which Hachimi handles itself and doesn't pass to the game. The F8 manual mode sends no input.
+- **Files it writes:** `longshot.cfg` (settings) in Hachimi's folder, and PNGs in
+  `%USERPROFILE%\Pictures\Long Screenshots`.
+
+## Install
+
+1. Download `hachimi_longshot.dll` from the [latest release](../../releases/latest).
+2. Copy it into the game folder (next to the game's `.exe`).
+3. Open `hachimi\config.json` in the game folder and add the DLL to `windows.load_libraries`:
+   ```json
+   "windows": {
+     "load_libraries": ["hachimi_longshot.dll"]
+   }
+   ```
+   Keep any other settings already in the `windows` block.
+4. Start the game. A **Long Screenshot** section appears in the Hachimi menu.
+
+## Use
+
+1. Open the screen you want with the list scrolled to the top.
+2. Open the Hachimi menu and click **Take Screenshot**.
+3. The menu closes, the list scrolls to the end, and a notification tells you where the PNG was saved.
+
+Details:
+
+- The mouse wheel is sent where the mouse points. If you leave the mouse where the button was, the plugin
+  first moves it to the game's list panel on the left (29% across, 65% down the window; adjustable under
+  **Settings**). You can also hover the list yourself during the short pause after clicking.
+- If nothing scrolls (or the screen has no list), a normal single screenshot is saved instead.
+- **Open screenshots folder** opens the output folder.
+- Hotkeys in game: **F9** takes a screenshot the same way as the button, from wherever the mouse points
+  (press again to stop early). **F8** starts and stops a capture where you scroll yourself.
+- **Settings**: scroll point, wheel notches per step, wait time per step, manual capture interval.
+
+## How it works
+
+1. **Find the list.** Consecutive frames are compared to find the rows that actually *move* with the
+   scroll: each row must match the previous frame at the scroll offset, clearly better than at other
+   offsets. Animated parts (race banners, button shines) change but don't move, so they're left out.
+   The columns are where anything changed within those rows, so blurred menus beside the dialog are ignored.
+2. **Line frames up.** Frames are aligned inside that rectangle with a coarse-to-fine search for the
+   vertical shift. This handles pauses, scrolling back and bouncing at the end of the list.
+3. **Keep only what's needed.** Frames about half a list-height apart are kept, plus the furthest point
+   reached, so memory stays bounded (max 120 frames).
+4. **Compose.** The output is cropped to the list plus a small margin. Everything above the list (title,
+   stats, tabs) comes from the first frame and everything below (Close button) from the last. Each list
+   row is taken from the frame where it sat nearest the middle of the list. Height is capped at 60,000 px.
+
+## Limits
+
+- Windows (Direct3D 11) only. Hachimi's present callback doesn't exist on Android.
+- Animated content inside the list may look slightly different where frames meet.
+- Sideways-scrolling lists aren't supported.
+
+## Build
+
+```sh
+# On Windows (MSVC toolchain)
+cargo build --release
+
+# Cross-compiling from Linux (needs mingw-w64)
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+The DLL ends up in `target/<target>/release/hachimi_longshot.dll`.
+
+### Tests
+
+```sh
+cargo test --release
+```
+
+The stitching tests run on any OS. They replay real game screens (`tests/data`) scrolled in wheel steps,
+uneven manual steps and with a bounce, plus race results with an animated banner and the Inspiration tab
+with an animated Close button. Every list row of the output is checked against the real list.
+
+## Credits
+
+- **Hachimi Edge** by kairusds and contributors, which provides the plugin API this builds on. Its
+  README asks people not to link to it from public sites, so it's credited here by name only.
+
+## License
+
+[GNU GPL v3.0 or later](LICENSE), the same license as Hachimi Edge. The plugin doesn't copy Hachimi's
+code, but it mirrors Hachimi's plugin API (function names and signatures) to talk to it, so it uses the
+same license to be safe.

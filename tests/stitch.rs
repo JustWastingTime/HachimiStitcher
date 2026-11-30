@@ -1,0 +1,277 @@
+use hachimi_longshot::stitch::{Collector, Frame};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo)
+    }
+}
+
+/// Simple RGBA image used to build scenes.
+#[derive(Clone)]
+struct Img {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+
+impl Img {
+    fn load(path: &str) -> Self {
+        let dec = png::Decoder::new(std::fs::File::open(path).unwrap());
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let (w, h) = (info.width as usize, info.height as usize);
+        let px = match info.color_type {
+            png::ColorType::Rgba => buf[..w * h * 4].to_vec(),
+            png::ColorType::Rgb => buf[..w * h * 3].chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+            c => panic!("unsupported {c:?}"),
+        };
+        Self { w, h, px }
+    }
+    fn row(&self, y: usize) -> &[u8] {
+        &self.px[y * self.w * 4..(y + 1) * self.w * 4]
+    }
+}
+
+/// Paste `page` rows [scroll, scroll+vh) into `bg` at (vx, vy), with light noise.
+fn render(bg: &Img, page: &Img, vx: usize, vy: usize, vh: usize, scroll: usize, noise: &mut Rng) -> Frame {
+    let mut px = bg.px.clone();
+    for y in 0..vh {
+        let src = page.row(scroll + y);
+        let d = ((vy + y) * bg.w + vx) * 4;
+        px[d..d + page.w * 4].copy_from_slice(src);
+    }
+    for p in px.chunks_exact_mut(4) {
+        p[0] = p[0].saturating_add((noise.next() % 3) as u8);
+        p[3] = 255;
+    }
+    Frame::new(bg.w, bg.h, px)
+}
+
+/// Find the page in the output: check every page row appears, in order, at a fixed column offset.
+fn assert_contains_page(out: &Frame, page: &Img, header: usize, max_scroll: usize, vh: usize) {
+    assert!(out.width >= page.w, "output narrower than the list");
+    let total_rows = max_scroll + vh;
+    // Find the horizontal offset of the list inside the output using the first content row.
+    let row_cost = |ox: usize, oy: usize, py: usize| -> u32 {
+        let o = &out.rgba[(oy * out.width + ox) * 4..(oy * out.width + ox + page.w) * 4];
+        let p = page.row(py);
+        o.chunks(4).zip(p.chunks(4)).map(|(a, b)| (a[1] as i32 - b[1] as i32).unsigned_abs()).sum()
+    };
+    let ox = (0..=out.width - page.w).min_by_key(|&ox| (0..20).map(|k| row_cost(ox, header + k * 10, k * 10)).sum::<u32>()).unwrap();
+    let mut bad = 0;
+    for y in 0..total_rows.min(out.height - header) {
+        if row_cost(ox, header + y, y) as usize > page.w * 3 {
+            if bad < 5 { eprintln!("first bad page row {y}"); }
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "{bad} of {total_rows} list rows differ from the real list");
+}
+
+/// Animate a banner band like the race banner: brightness pulse plus a sliding shine.
+fn animate(frame: &mut Frame, t: usize, x0: usize, x1: usize, y0: usize, y1: usize) {
+    let pulse = ((t * 37) % 41) as i32 - 20;
+    let shine_x = x0 + (t * 53) % (x1 - x0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y * frame.width + x) * 4;
+            let shine = if x.abs_diff(shine_x + (y - y0) / 3) < 25 { 70 } else { 0 };
+            for c in 0..3 {
+                frame.rgba[i + c] = (frame.rgba[i + c] as i32 + pulse + shine).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+fn scroll_run(bg: &Img, page: &Img, vx: usize, vy: usize, vh: usize, steps: &[isize], save: Option<&str>) -> Frame {
+    scroll_run_anim(bg, page, vx, vy, vh, steps, save, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scroll_run_anim(
+    bg: &Img,
+    page: &Img,
+    vx: usize,
+    vy: usize,
+    vh: usize,
+    steps: &[isize],
+    save: Option<&str>,
+    anim: Option<(usize, usize, usize, usize)>,
+) -> Frame {
+    let max_scroll = page.h - vh;
+    let mut noise = Rng(99);
+    let mut c = Collector::new(500);
+    let mut scroll = 0usize;
+    let mut max_seen = 0;
+    let frame_at = |scroll: usize, t: usize, noise: &mut Rng| {
+        let mut f = render(bg, page, vx, vy, vh, scroll, noise);
+        if let Some((x0, x1, y0, y1)) = anim {
+            animate(&mut f, t, x0, x1, y0, y1);
+        }
+        f
+    };
+    c.push(frame_at(0, 0, &mut noise));
+    for (t, &s) in steps.iter().enumerate() {
+        scroll = ((scroll as isize + s).max(0) as usize).min(max_scroll);
+        max_seen = max_seen.max(scroll);
+        let r = c.push(frame_at(scroll, t + 1, &mut noise));
+        if std::env::var_os("LONGSHOT_DEBUG").is_some() {
+            let tag = match r { hachimi_longshot::stitch::PushResult::Started => "start", hachimi_longshot::stitch::PushResult::Still => "still", hachimi_longshot::stitch::PushResult::Moved => "moved", hachimi_longshot::stitch::PushResult::Gap => "GAP", hachimi_longshot::stitch::PushResult::Rejected(_) => "rej" };
+            eprintln!("step {s} scroll {scroll} -> {tag} kept {}", c.kept_count());
+        }
+    }
+    let out = c.finish(100_000).expect("stitched");
+    assert!(out.scrolled);
+    if let Some(p) = save {
+        hachimi_longshot::stitch::encode_png(&out.image, std::path::Path::new(p)).unwrap();
+    }
+    assert_contains_page(&out.image, page, vy, max_seen, vh);
+    assert_eq!(out.image.height, bg.h + max_seen, "output height");
+    out.image
+}
+
+// ---------- realistic: the skill list from the game's character details dialog ----------
+
+const VX: usize = 262;
+const VY: usize = 497;
+const VH: usize = 443;
+
+fn fixtures() -> (Img, Img) {
+    let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    (Img::load(&format!("{d}details.png")), Img::load(&format!("{d}list_page.png")))
+}
+
+#[test]
+fn skill_list_wheel_steps() {
+    let (bg, page) = fixtures();
+    // Wheel steps of ~56 px like the game, then a few frames at the end.
+    let mut steps = vec![56isize; 8];
+    steps.extend([0, 0, 0]);
+    let out = scroll_run(&bg, &page, VX, VY, VH, &steps, std::env::var("SAVE_OUT").ok().as_deref());
+    // Cropped to the dialog area, not the whole 1920-wide screen.
+    assert!(out.width < 800, "width {}", out.width);
+}
+
+#[test]
+fn skill_list_uneven_manual_scroll() {
+    let (bg, page) = fixtures();
+    let mut rng = Rng(7);
+    let steps: Vec<isize> = (0..40).map(|_| rng.range(0, 40) as isize).collect();
+    scroll_run(&bg, &page, VX, VY, VH, &steps, None);
+}
+
+#[test]
+fn skill_list_bounce_at_end() {
+    let (bg, page) = fixtures();
+    let steps = [120isize, 120, 120, -20, 15, 5, 0, 0];
+    scroll_run(&bg, &page, VX, VY, VH, &steps, None);
+}
+
+#[test]
+fn nothing_scrolled_saves_single_frame() {
+    let (bg, page) = fixtures();
+    let mut noise = Rng(1);
+    let mut c = Collector::new(50);
+    for _ in 0..5 {
+        c.push(render(&bg, &page, VX, VY, VH, 0, &mut noise));
+    }
+    let out = c.finish(100_000).expect("single frame saved");
+    assert!(!out.scrolled);
+    assert_eq!((out.image.width, out.image.height), (bg.w, bg.h));
+}
+
+/// Race results: an animated banner sits right above the list. Only the list may be stitched.
+#[test]
+fn race_results_with_animated_banner() {
+    let (bg, _) = fixtures();
+    let page = make_cards(578, 2200, 21);
+    let mut steps = vec![56isize; 40];
+    steps.extend([0, 0, 0, 0]); // banner keeps animating at the end
+    let banner = Some((257, 850, 80, 490));
+    let out = scroll_run_anim(&bg, &page, VX, VY, VH, &steps, std::env::var("SAVE_RACE").ok().as_deref(), banner);
+    assert!(out.width < 800, "width {}", out.width);
+}
+
+/// Inspiration tab: long list with empty gaps between sections, and the Close
+/// button below the list has an animated shine. The button must not be stitched in.
+#[test]
+fn inspiration_with_animated_close_button() {
+    let (bg, _) = fixtures();
+    let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let page = Img::load(&format!("{d}inspiration_page.png"));
+    let mut steps = vec![56isize; 14];
+    steps.extend([0, 0, 0, 0]);
+    let close_button = Some((430, 680, 960, 1035));
+    let out = scroll_run_anim(&bg, &page, VX, VY, VH, &steps, std::env::var("SAVE_INSP").ok().as_deref(), close_button);
+    assert!(out.width < 800, "width {}", out.width);
+}
+
+/// Animated banner while the list never moves: still saves one plain frame.
+#[test]
+fn animated_banner_without_scrolling() {
+    let (bg, page) = fixtures();
+    let mut noise = Rng(1);
+    let mut c = Collector::new(50);
+    for t in 0..8 {
+        let mut f = render(&bg, &page, VX, VY, VH, 0, &mut noise);
+        animate(&mut f, t, 257, 850, 80, 490);
+        c.push(f);
+    }
+    let out = c.finish(100_000).expect("frame saved");
+    assert!(!out.scrolled);
+}
+
+// ---------- synthetic: long list of similar cards ----------
+
+fn make_cards(w: usize, h: usize, seed: u64) -> Img {
+    let mut rng = Rng(seed);
+    let mut px = vec![0u8; w * h * 4];
+    for p in px.chunks_exact_mut(4) {
+        p.copy_from_slice(&[235, 230, 220, 255]);
+    }
+    let mut set = |x: usize, y: usize, c: [u8; 4]| px[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&c);
+    let card_h = 70;
+    let mut y = 6;
+    while y + card_h < h {
+        for yy in y..y + card_h - 8 {
+            for x in 8..w - 8 {
+                set(x, yy, [255, 255, 255, 255]);
+            }
+        }
+        let c = [rng.range(0, 255) as u8, rng.range(0, 255) as u8, rng.range(0, 255) as u8, 255];
+        for yy in y + 10..y + 50 {
+            for x in 16..56 {
+                set(x, yy, c);
+            }
+        }
+        let mut x = 70;
+        while x < w - 30 {
+            let len = rng.range(8, 40) as usize;
+            for yy in y + 20..y + 32 {
+                for xx in x..(x + len).min(w - 20) {
+                    set(xx, yy, [40, 40, 50, 255]);
+                }
+            }
+            x += len + rng.range(5, 12) as usize;
+        }
+        y += card_h;
+    }
+    Img { w, h, px }
+}
+
+#[test]
+fn long_synthetic_list_on_real_background() {
+    let (bg, _) = fixtures();
+    let page = make_cards(578, 6000, 3);
+    let mut rng = Rng(11);
+    let steps: Vec<isize> = (0..200).map(|_| match rng.range(0, 6) { 0 => 0, 1 => -(rng.range(1, 20) as isize), _ => rng.range(20, 180) as isize }).collect();
+    scroll_run(&bg, &page, VX, VY, VH, &steps, None);
+}

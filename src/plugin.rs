@@ -1,0 +1,560 @@
+//! Hachimi plugin entry point, menu UI and capture state machine (Windows).
+//!
+//! Uses only these Hachimi APIs: log, menu section + basic widgets,
+//! notifications, data path, and the present callback. No interceptor hooks,
+//! no il2cpp calls, no game memory reads or writes.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_F8,
+    VK_F9, VK_RIGHT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetCursorPos, GetForegroundWindow, PostMessageW, SetCursorPos, WM_KEYDOWN, WM_KEYUP,
+};
+
+use crate::capture::{game_window, Grabber};
+use crate::session::Session;
+
+// ---------------------------------------------------------------- Hachimi API
+
+type GetApiFn = extern "C" fn(name: *const c_char) -> *mut c_void;
+type UiFn = unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool;
+type MenuSectionCb = extern "C" fn(ui: *mut c_void, userdata: *mut c_void);
+type PresentCb = unsafe extern "C" fn(swapchain: *mut c_void, userdata: *mut c_void);
+
+#[repr(i32)]
+pub enum InitResult {
+    Error = 0,
+    Ok = 1,
+}
+
+struct Api {
+    log: unsafe extern "C" fn(level: i32, target: *const c_char, message: *const c_char),
+    register_menu_section: unsafe extern "C" fn(cb: Option<MenuSectionCb>, userdata: *mut c_void) -> bool,
+    show_notification: unsafe extern "C" fn(message: *const c_char) -> bool,
+    register_present: unsafe extern "C" fn(cb: Option<PresentCb>, userdata: *mut c_void) -> bool,
+    get_base_dir: unsafe extern "C" fn() -> *const c_char,
+    heading: UiFn,
+    label: UiFn,
+    small: UiFn,
+    button: UiFn,
+    separator: unsafe extern "C" fn(ui: *mut c_void) -> bool,
+    checkbox: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut bool) -> bool,
+    slider_u32: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut u32, min: u32, max: u32) -> bool,
+}
+
+static API: OnceLock<Api> = OnceLock::new();
+
+fn api() -> &'static Api {
+    API.get().expect("plugin not initialized")
+}
+
+unsafe fn load(get_api: GetApiFn, name: &CStr) -> Option<*mut c_void> {
+    let p = get_api(name.as_ptr());
+    (!p.is_null()).then_some(p)
+}
+
+macro_rules! sym {
+    ($get:expr, $name:literal) => {
+        match load($get, $name) {
+            Some(p) => std::mem::transmute(p),
+            None => return None,
+        }
+    };
+}
+
+unsafe fn load_api(g: GetApiFn) -> Option<Api> {
+    Some(Api {
+        log: sym!(g, c"log"),
+        register_menu_section: sym!(g, c"gui_register_menu_section"),
+        show_notification: sym!(g, c"gui_show_notification"),
+        register_present: sym!(g, c"hachimi_register_present_callback"),
+        get_base_dir: sym!(g, c"hachimi_get_base_dir"),
+        heading: sym!(g, c"gui_ui_heading"),
+        label: sym!(g, c"gui_ui_label"),
+        small: sym!(g, c"gui_ui_small"),
+        button: sym!(g, c"gui_ui_button"),
+        separator: sym!(g, c"gui_ui_separator"),
+        checkbox: sym!(g, c"gui_ui_checkbox"),
+        slider_u32: sym!(g, c"gui_ui_slider_u32"),
+    })
+}
+
+fn cs(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap()
+}
+
+fn log_info(msg: &str) {
+    unsafe { (api().log)(3, c"longshot".as_ptr(), cs(msg).as_ptr()) }
+}
+
+fn notify(msg: &str) {
+    log_info(msg);
+    unsafe { (api().show_notification)(cs(msg).as_ptr()) };
+}
+
+/// Hachimi's own folder (next to its config.json). Never the game's data folder.
+fn hachimi_dir() -> PathBuf {
+    let p = unsafe { (api().get_base_dir)() };
+    if p.is_null() {
+        return PathBuf::from(".");
+    }
+    PathBuf::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+/// Where screenshots go: Pictures\Long Screenshots, else Hachimi's folder.
+fn output_dir() -> PathBuf {
+    match std::env::var_os("USERPROFILE") {
+        Some(home) if PathBuf::from(&home).join("Pictures").is_dir() => {
+            PathBuf::from(home).join("Pictures").join("Long Screenshots")
+        }
+        _ => hachimi_dir().join("longshot"),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, _version: i32) -> InitResult {
+    let Some(a) = (unsafe { load_api(get_api) }) else {
+        return InitResult::Error;
+    };
+    let _ = API.set(a);
+    let api = api();
+    unsafe {
+        if !(api.register_present)(Some(on_present), std::ptr::null_mut()) {
+            log_info("Present callback unavailable (not Windows?); long screenshots disabled.");
+            return InitResult::Error;
+        }
+        (api.register_menu_section)(Some(on_menu), std::ptr::null_mut());
+    }
+    STATE.lock().unwrap().settings = Settings::load();
+    log_info("Long screenshot plugin loaded. F8: manual capture, F9: auto-scroll capture.");
+    InitResult::Ok
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Clone)]
+struct Settings {
+    /// Where the wheel is aimed when the mouse wasn't moved, in % of the game window.
+    scroll_x_pct: u32,
+    scroll_y_pct: u32,
+    wheel_notches: u32,
+    settle_ms: u32,
+    manual_interval_ms: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { scroll_x_pct: 29, scroll_y_pct: 65, wheel_notches: 2, settle_ms: 400, manual_interval_ms: 120 }
+    }
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        hachimi_dir().join("longshot.cfg")
+    }
+
+    fn load() -> Self {
+        let mut s = Self::default();
+        if let Ok(text) = std::fs::read_to_string(Self::path()) {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let v = v.trim();
+                match k.trim() {
+                    "scroll_x_pct" => s.scroll_x_pct = v.parse().unwrap_or(s.scroll_x_pct).clamp(1, 99),
+                    "scroll_y_pct" => s.scroll_y_pct = v.parse().unwrap_or(s.scroll_y_pct).clamp(1, 99),
+                    "wheel_notches" => s.wheel_notches = v.parse().unwrap_or(s.wheel_notches).clamp(1, 10),
+                    "settle_ms" => s.settle_ms = v.parse().unwrap_or(s.settle_ms).clamp(100, 2000),
+                    "manual_interval_ms" => {
+                        s.manual_interval_ms = v.parse().unwrap_or(s.manual_interval_ms).clamp(50, 1000)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+
+    fn save(&self) {
+        let text = format!(
+            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\n",
+            self.scroll_x_pct, self.scroll_y_pct, self.wheel_notches, self.settle_ms, self.manual_interval_ms
+        );
+        let _ = std::fs::write(Self::path(), text);
+    }
+}
+
+// ---------------------------------------------------------------- state
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Manual,
+    Auto,
+}
+
+enum Mode {
+    Idle,
+    /// Started from the menu: give the user time to close it and hover the list.
+    Countdown { kind: Kind, until: Instant, click_pos: Option<(i32, i32)> },
+    Manual { next_grab: Instant },
+    Auto { next_step: Instant, steps: u32, awaiting: bool },
+    /// Stitching in the background.
+    Saving,
+}
+
+struct State {
+    settings: Settings,
+    mode: Mode,
+    session: Option<Session>,
+    grabber: Grabber,
+    keys_down: [bool; 2],
+    status: String,
+    error_shown: bool,
+    /// Game window seen in the last present call.
+    hwnd: isize,
+    show_settings: bool,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    settings: Settings { scroll_x_pct: 29, scroll_y_pct: 65, wheel_notches: 2, settle_ms: 400, manual_interval_ms: 120 },
+    hwnd: 0,
+    show_settings: false,
+    mode: Mode::Idle,
+    session: None,
+    grabber: Grabber::new(),
+    keys_down: [false; 2],
+    status: String::new(),
+    error_shown: false,
+});
+
+const MAX_AUTO_STEPS: u32 = 400;
+
+fn timestamp() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "longshot_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+impl State {
+    fn is_busy(&self) -> bool {
+        !matches!(self.mode, Mode::Idle)
+    }
+
+    fn begin(&mut self, kind: Kind, delay: Duration, from_menu: bool) {
+        if self.is_busy() {
+            return;
+        }
+        let click_pos = from_menu.then(cursor_pos).flatten();
+        self.mode = Mode::Countdown { kind, until: Instant::now() + delay, click_pos };
+        self.error_shown = false;
+    }
+
+    fn start_now(&mut self, kind: Kind, click_pos: Option<(i32, i32)>) {
+        // Started from the menu button and the mouse is still where the button was:
+        // aim at the game's scrollable panel (left side of the window by default).
+        if kind == Kind::Auto {
+            if let (Some((cx, cy)), Some((x, y))) = (click_pos, cursor_pos()) {
+                if (x - cx).abs() < 12 && (y - cy).abs() < 12 {
+                    aim_cursor(HWND(self.hwnd as *mut c_void), self.settings.scroll_x_pct, self.settings.scroll_y_pct);
+                }
+            }
+        }
+        let out = output_dir();
+        self.session = Some(Session::start(out, timestamp()));
+        let now = Instant::now();
+        self.mode = match kind {
+            Kind::Manual => {
+                notify("Long screenshot: scroll down now. Press F8 again to finish.");
+                Mode::Manual { next_grab: now }
+            }
+            Kind::Auto => {
+                notify("Taking long screenshot: auto-scrolling to the end of the list. Press F9 to stop early.");
+                Mode::Auto { next_step: now, steps: 0, awaiting: false }
+            }
+        };
+    }
+
+    fn stop_and_save(&mut self) {
+        match self.mode {
+            Mode::Countdown { .. } => {
+                self.mode = Mode::Idle;
+            }
+            Mode::Manual { .. } | Mode::Auto { .. } => {
+                if let Some(s) = &mut self.session {
+                    s.finish();
+                }
+                self.grabber.release();
+                self.mode = Mode::Saving;
+            }
+            _ => {}
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.cancel();
+        }
+        self.session = None;
+        self.grabber.release();
+        self.mode = Mode::Idle;
+        notify("Long screenshot cancelled.");
+    }
+
+    fn grab_and_push(&mut self, swapchain: *mut c_void) -> bool {
+        match unsafe { self.grabber.grab(swapchain) } {
+            Ok(frame) => self.session.as_ref().is_some_and(|s| s.try_push(frame)),
+            Err(e) => {
+                if !self.error_shown {
+                    notify(&format!("Long screenshot capture failed: {e}"));
+                    self.error_shown = true;
+                }
+                self.cancel();
+                false
+            }
+        }
+    }
+
+    fn drain_messages(&mut self) {
+        let Some(session) = &self.session else { return };
+        let msgs: Vec<String> = std::mem::take(&mut *session.status.messages.lock().unwrap());
+        for m in &msgs {
+            notify(m);
+        }
+        if let Some(last) = msgs.last() {
+            self.status = last.clone();
+        }
+        let stop = session.status.stop_requested.load(Ordering::SeqCst);
+        let finished = session.status.finished.load(Ordering::SeqCst);
+        if stop && matches!(self.mode, Mode::Manual { .. } | Mode::Auto { .. }) {
+            self.stop_and_save();
+        }
+        if finished {
+            self.session = None;
+            self.mode = Mode::Idle;
+        }
+    }
+
+    fn tick(&mut self, swapchain: *mut c_void, hwnd: HWND) {
+        self.hwnd = hwnd.0 as isize;
+        self.poll_hotkeys(hwnd);
+        self.drain_messages();
+        let now = Instant::now();
+        match self.mode {
+            Mode::Countdown { kind, until, click_pos } if now >= until => self.start_now(kind, click_pos),
+            Mode::Manual { next_grab } if now >= next_grab => {
+                self.grab_and_push(swapchain);
+                if let Mode::Manual { next_grab } = &mut self.mode {
+                    *next_grab = now + Duration::from_millis(self.settings.manual_interval_ms as u64);
+                }
+            }
+            Mode::Auto { next_step, steps, awaiting } if now >= next_step => {
+                let Some(session) = &self.session else { return };
+                let st = session.status.clone();
+                if awaiting && st.in_flight.load(Ordering::SeqCst) > 0 {
+                    return; // wait until the worker has looked at the last frame
+                }
+                if awaiting && st.still_streak.load(Ordering::SeqCst) >= 2 {
+                    notify("Reached the end of the list.");
+                    self.stop_and_save();
+                    return;
+                }
+                if steps >= MAX_AUTO_STEPS {
+                    self.stop_and_save();
+                    return;
+                }
+                if !self.grab_and_push(swapchain) {
+                    return; // worker busy; try again next frame
+                }
+                send_wheel(self.settings.wheel_notches, hwnd);
+                self.mode = Mode::Auto {
+                    next_step: now + Duration::from_millis(self.settings.settle_ms as u64),
+                    steps: steps + 1,
+                    awaiting: true,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_hotkeys(&mut self, hwnd: HWND) {
+        let focused = unsafe { GetForegroundWindow() } == hwnd;
+        for (i, key) in [VK_F8, VK_F9].into_iter().enumerate() {
+            let down = focused && key_down(key);
+            let pressed = down && !self.keys_down[i];
+            self.keys_down[i] = down;
+            if !pressed {
+                continue;
+            }
+            let kind = if i == 0 { Kind::Manual } else { Kind::Auto };
+            match self.mode {
+                Mode::Idle => self.begin(kind, Duration::from_millis(if kind == Kind::Auto { 300 } else { 0 }), false),
+                Mode::Saving => notify("Still saving the last long screenshot..."),
+                _ => self.stop_and_save(),
+            }
+        }
+    }
+}
+
+fn cursor_pos() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x, p.y))
+}
+
+fn aim_cursor(hwnd: HWND, x_pct: u32, y_pct: u32) {
+    let mut r = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut r).is_err() {
+            return;
+        }
+        let mut p = POINT {
+            x: (r.right - r.left) * x_pct as i32 / 100,
+            y: (r.bottom - r.top) * y_pct as i32 / 100,
+        };
+        if ClientToScreen(hwnd, &mut p).as_bool() {
+            let _ = SetCursorPos(p.x, p.y);
+        }
+    }
+}
+
+/// Hachimi's menu toggle key, from its config.json (default: Right arrow).
+fn menu_toggle_key() -> u16 {
+    let default = VK_RIGHT.0;
+    let Ok(text) = std::fs::read_to_string(hachimi_dir().join("config.json")) else { return default };
+    let Some(i) = text.find("\"menu_open_key\"") else { return default };
+    let rest = &text[i + "\"menu_open_key\"".len()..];
+    let digits: String = rest
+        .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().unwrap_or(default)
+}
+
+/// Close Hachimi's menu the same way its hotkey does. Hachimi handles this key
+/// itself and does not pass it on to the game.
+fn close_hachimi_menu(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let key = menu_toggle_key() as usize;
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(key), LPARAM(1));
+        let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(key), LPARAM((1 | (1 << 30) | (1 << 31)) as isize));
+    }
+}
+
+fn open_folder(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000) != 0
+}
+
+/// Ordinary OS mouse-wheel input (scroll down), same as a macro tool would send.
+fn send_wheel(notches: u32, hwnd: HWND) {
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return; // never send input to another app
+    }
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: (-120i32 * notches as i32) as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+}
+
+// ---------------------------------------------------------------- callbacks
+
+unsafe extern "C" fn on_present(swapchain: *mut c_void, _userdata: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut state) = STATE.try_lock() else { return };
+        let Some(hwnd) = game_window(swapchain) else { return };
+        state.tick(swapchain, hwnd);
+    }));
+}
+
+extern "C" fn on_menu(ui: *mut c_void, _userdata: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe { draw_menu(ui) }));
+}
+
+unsafe fn draw_menu(ui: *mut c_void) {
+    let a = api();
+    let Ok(mut st) = STATE.lock() else { return };
+    (a.heading)(ui, c"Long Screenshot".as_ptr());
+
+    match st.mode {
+        Mode::Idle => {
+            if (a.button)(ui, c"Take Screenshot".as_ptr()) {
+                close_hachimi_menu(HWND(st.hwnd as *mut c_void));
+                st.begin(Kind::Auto, Duration::from_millis(800), true);
+            }
+        }
+        Mode::Saving => {
+            (a.label)(ui, c"Stitching and saving...".as_ptr());
+        }
+        _ => {
+            let kept = st.session.as_ref().map_or(0, |s| s.status.kept.load(Ordering::SeqCst));
+            (a.label)(ui, cs(&format!("Capturing... {kept} frames")).as_ptr());
+            if (a.button)(ui, c"Stop and save".as_ptr()) {
+                st.stop_and_save();
+            }
+            if (a.button)(ui, c"Cancel".as_ptr()) {
+                st.cancel();
+            }
+        }
+    }
+    if !st.status.is_empty() {
+        (a.small)(ui, cs(&st.status).as_ptr());
+    }
+    if (a.button)(ui, c"Open screenshots folder".as_ptr()) {
+        open_folder(&output_dir());
+    }
+
+    let mut show = st.show_settings;
+    (a.checkbox)(ui, c"Settings".as_ptr(), &mut show);
+    st.show_settings = show;
+    if show {
+        let mut s = st.settings.clone();
+        let mut changed = false;
+        changed |= (a.slider_u32)(ui, c"Scroll point X (% of window)".as_ptr(), &mut s.scroll_x_pct, 1, 99);
+        changed |= (a.slider_u32)(ui, c"Scroll point Y (% of window)".as_ptr(), &mut s.scroll_y_pct, 1, 99);
+        changed |= (a.slider_u32)(ui, c"Wheel notches per step".as_ptr(), &mut s.wheel_notches, 1, 10);
+        changed |= (a.slider_u32)(ui, c"Wait after each step (ms)".as_ptr(), &mut s.settle_ms, 100, 2000);
+        changed |= (a.slider_u32)(ui, c"Manual capture interval (ms)".as_ptr(), &mut s.manual_interval_ms, 50, 1000);
+        if changed {
+            s.save();
+            st.settings = s;
+        }
+        (a.small)(
+            ui,
+            cs(&format!(
+                "Hotkeys in game: F9 = take screenshot (auto-scroll from where the mouse points), F8 = start/stop capture while you scroll yourself. Saved to {}",
+                output_dir().display()
+            ))
+            .as_ptr(),
+        );
+    }
+    (a.separator)(ui);
+}

@@ -25,6 +25,14 @@ const MOTION_ROW_CHANGED: f32 = 4.0;
 const MOTION_ROW_MATCH: f32 = 5.0;
 /// ...and is at least this much worse at neighbouring shifts.
 const MOTION_DISTINCT: f32 = 6.0;
+/// Minimum height of a section header bar, in rows.
+const BAR_MIN_ROWS: usize = 8;
+/// Bars closer than this (in content rows) are the same bar seen in two frames.
+const BAR_DEDUP: isize = 24;
+/// The first bar must be within this many rows of the top of the list.
+const BAR_TOP_SLACK: isize = 80;
+/// Rows left above the cut-off section's bar.
+const BAR_CUT_GAP: isize = 6;
 /// A row whose signature varies less than this across its width counts as empty.
 const BLANK_ROW_RANGE: f32 = 10.0;
 /// Mean cell difference inside the scroll rectangle below which a frame counts as "not moved".
@@ -289,6 +297,10 @@ pub struct Collector {
     motion_pairs: u32,
     /// Most recent frame judged "not moved"; used as the true resting end.
     latest: Option<Analysed>,
+    /// Running content offset of each kept frame (for early section detection).
+    kept_off: Vec<isize>,
+    /// Content positions of full-width section header bars seen so far.
+    bars: Vec<isize>,
     pub gaps: usize,
 }
 
@@ -308,6 +320,8 @@ impl Collector {
             votes: Vec::new(),
             motion_pairs: 0,
             latest: None,
+            kept_off: Vec::new(),
+            bars: Vec::new(),
             gaps: 0,
         }
     }
@@ -446,6 +460,7 @@ impl Collector {
             self.prev_luma = new.luma.clone();
             self.motion = vec![false; new.frame.height];
             self.votes = vec![0; new.frame.height];
+            self.kept_off.push(0);
             self.kept.push(new);
             return PushResult::Started;
         }
@@ -485,8 +500,8 @@ impl Collector {
         if shift.is_good() && shift.dy != 0 {
             if let Some(&(_, pdy)) = self.pending.as_ref() {
                 if pdy.signum() != shift.dy.signum() || shift.dy.abs() < pdy.abs() {
-                    let (p, _) = self.pending.take().unwrap();
-                    if let r @ PushResult::Rejected(_) = self.keep(p) {
+                    let (p, pdy) = self.pending.take().unwrap();
+                    if let r @ PushResult::Rejected(_) = self.keep(p, pdy, rect) {
                         return r;
                     }
                     shift = shift_from_last(&self.kept);
@@ -499,7 +514,7 @@ impl Collector {
             return PushResult::Still;
             }
             if shift.dy.unsigned_abs() >= rect.height() / 2 {
-                return self.keep(new);
+                return self.keep(new, shift.dy, rect);
             }
             self.pending = Some((new, shift.dy));
             return PushResult::Moved;
@@ -507,8 +522,8 @@ impl Collector {
 
         // Overlap with the last kept frame was lost. Fall back to the most
         // recent good candidate, then try again.
-        if let Some((p, _)) = self.pending.take() {
-            if let r @ PushResult::Rejected(_) = self.keep(p) {
+        if let Some((p, pdy)) = self.pending.take() {
+            if let r @ PushResult::Rejected(_) = self.keep(p, pdy, rect) {
                 return r;
             }
             let s = shift_from_last(&self.kept);
@@ -518,22 +533,47 @@ impl Collector {
             }
         }
         self.gaps += 1;
-        match self.keep(new) {
+        match self.keep(new, rect.height() as isize, rect) {
             PushResult::Moved => PushResult::Gap,
             r => r,
         }
     }
 
-    fn keep(&mut self, k: Analysed) -> PushResult {
+    /// Keep a frame that moved `dy` rows from the last kept one.
+    fn keep(&mut self, k: Analysed, dy: isize, rect: Rect) -> PushResult {
         if self.kept.len() >= self.max_frames {
             return PushResult::Rejected(format!(
                 "Reached the {}-frame limit; saving what was captured.",
                 self.max_frames
             ));
         }
+        let off = self.kept_off.last().copied().unwrap_or(0) + dy;
+        // The first frame was kept before the list area was known: scan it now.
+        let mut found: Vec<isize> = Vec::new();
+        if self.kept.len() == 1 {
+            found.extend(section_bars(&self.kept[0].frame, rect).into_iter().map(|b| b as isize));
+        }
+        found.extend(section_bars(&k.frame, rect).into_iter().map(|b| off + b as isize));
+        for pos in found {
+            if !self.bars.iter().any(|&x| (x - pos).abs() < BAR_DEDUP) {
+                self.bars.push(pos);
+                self.bars.sort_unstable();
+            }
+        }
+        if std::env::var_os("LONGSHOT_DEBUG").is_some() {
+            eprintln!("keep off={off} rect={rect:?} local bars={:?} all={:?}", section_bars(&k.frame, rect), self.bars);
+        }
+        self.kept_off.push(off);
         self.kept.push(k);
         self.pending = None;
         PushResult::Moved
+    }
+
+    /// True once the capture has scrolled into a second full-width section
+    /// header after one at the very top of the list (the Inspiration tab's
+    /// "Inspiration History" after "Sparks"). Capturing can stop here.
+    pub fn reached_trailing_section(&self) -> bool {
+        trailing_section_cut(&self.bars, 0).is_some()
     }
 
     /// Stitch everything collected so far. If nothing scrolled, returns the
@@ -608,8 +648,70 @@ impl Collector {
         if std::env::var_os("LONGSHOT_DEBUG").is_some() {
             eprintln!("offsets {offsets:?} clip to [{lo}, {hi}]");
         }
+        // Inspiration tab: leave out "Inspiration History" (a second section
+        // header bar after the one at the top of the list).
+        let mut bars: Vec<isize> = Vec::new();
+        for (k, f) in self.kept.iter().enumerate() {
+            for b in section_bars(&f.frame, rect) {
+                let pos = offsets[k] + b as isize;
+                if !bars.iter().any(|&x| (x - pos).abs() < BAR_DEDUP) {
+                    bars.push(pos);
+                }
+            }
+        }
+        bars.sort_unstable();
+        let mut content_end = hi + rh;
+        if let Some(cut) = trailing_section_cut(&bars, lo) {
+            content_end = content_end.min(cut);
+        }
+        if std::env::var_os("LONGSHOT_DEBUG").is_some() {
+            eprintln!("section bars {bars:?} content end {content_end}");
+        }
         let frames: Vec<Frame> = self.kept.into_iter().map(|k| k.frame).collect();
-        Some(composite(&frames, &offsets, rect, max_height, lo, hi))
+        Some(composite(&frames, &offsets, rect, max_height, lo, content_end))
+    }
+}
+
+/// Local rows (inside `rect`) where a full-width green section header bar
+/// starts, like "Sparks" or "Inspiration History". Bars cut by the edge of the
+/// list are ignored.
+fn section_bars(frame: &Frame, rect: Rect) -> Vec<usize> {
+    let width = rect.right - rect.left;
+    let is_bar_row = |y: usize| {
+        let row = &frame.row(y)[rect.left * 4..rect.right * 4];
+        let green = row
+            .chunks_exact(4)
+            .filter(|p| {
+                let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                g > r + 40 && g > b + 60
+            })
+            .count();
+        green * 10 >= width * 6
+    };
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for y in rect.top..=rect.bottom {
+        let on = y < rect.bottom && is_bar_row(y);
+        match (on, start) {
+            (true, None) => start = Some(y),
+            (false, Some(s)) => {
+                if y - s >= BAR_MIN_ROWS && s > rect.top && y < rect.bottom {
+                    out.push(s - rect.top);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// If the list starts with a section bar and a second one follows, the
+/// content position to cut at (just above the second bar).
+fn trailing_section_cut(bars: &[isize], list_start: isize) -> Option<isize> {
+    match bars {
+        [first, second, ..] if first - list_start <= BAR_TOP_SLACK => Some(second - BAR_CUT_GAP),
+        _ => None,
     }
 }
 
@@ -624,7 +726,7 @@ pub struct Stitched {
 /// rectangle plus a small margin. For each output row, use the frame where
 /// that row sat closest to the middle of the rectangle, which avoids edge
 /// fades. Rows above come from the first frame, rows below from the last.
-fn composite(frames: &[Frame], offsets: &[isize], rect: Rect, max_height: usize, min_y: isize, max_y: isize) -> Stitched {
+fn composite(frames: &[Frame], offsets: &[isize], rect: Rect, max_height: usize, min_y: isize, content_end: isize) -> Stitched {
     let first = &frames[0];
     let last = frames.last().unwrap();
     let (w, h) = (first.width, first.height);
@@ -634,7 +736,7 @@ fn composite(frames: &[Frame], offsets: &[isize], rect: Rect, max_height: usize,
     let out_w = x1 - x0;
 
     let rh = rect.height() as isize;
-    let content = (max_y - min_y + rh) as usize;
+    let content = (content_end - min_y).max(1) as usize;
     let header = rect.top;
     let footer = h - rect.bottom;
     let mut content_rows = content;

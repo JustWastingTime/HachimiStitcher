@@ -51,6 +51,8 @@ Details:
   first moves it to the game's list panel on the left (29% across, 65% down the window; adjustable under
   **Settings**). You can also hover the list yourself during the short pause after clicking.
 - If nothing scrolls (or the screen has no list), a normal single screenshot is saved instead.
+- **Inspiration tab:** for umas used as a parent, the list continues with an *Inspiration History*
+  section. The capture stops when it reaches that section and the image ends after the last spark group.
 - **Open screenshots folder** opens the output folder.
 - Hotkeys in game: **F9** takes a screenshot the same way as the button, from wherever the mouse points
   (press again to stop early). **F8** starts and stops a capture where you scroll yourself.
@@ -71,7 +73,9 @@ Details:
 4. **Compose.** The output is cropped to the list plus a small margin. Everything above the list (title,
    stats, tabs) comes from the first frame and everything below (Close button) from the last. Each list
    row is taken from the frame where it sat nearest the middle of the list. Height is capped at 60,000 px.
-5. **Ends.** Lists spring a little past their end and back. Frames caught mid-bounce show empty space,
+5. **Sections.** If the list starts with a full-width green section bar (like *Sparks*) and a second one
+   appears (like *Inspiration History*), the image is cut just above the second bar.
+6. **Ends.** Lists spring a little past their end and back. Frames caught mid-bounce show empty space,
    so the final resting frame defines where the list ends.
 
 ## Limits
@@ -101,7 +105,8 @@ cargo test --release
 
 The stitching tests run on any OS. They replay real game screens (`tests/data`) scrolled in wheel steps,
 uneven manual steps and with a bounce, plus race results with an animated banner and the Inspiration tab
-with an animated Close button, and an end-of-list bounce with a moving backdrop. Every list row of
+with an animated Close button, an end-of-list bounce with a moving backdrop, and an Inspiration tab
+that continues into Inspiration History. Every list row of
 the output is checked against the real list.
 
 ## Credits

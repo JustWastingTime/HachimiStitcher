@@ -1,6 +1,6 @@
 [package]
 name = "hachimi-longshot"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Long (scrolling) screenshot plugin for Hachimi Edge. Reads finished frames only; installs no hooks."
 repository = "https://github.com/JustWastingTime/HachimiStitcher"

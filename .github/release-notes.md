@@ -1,7 +1,7 @@
-Adds a save folder setting.
+Leaves out Inspiration History on the Inspiration tab.
 
-- **Settings → Save folder:** type any folder path (environment variables like `%USERPROFILE%\Desktop` work). It's remembered between sessions and created if it doesn't exist. Leave it empty or click **Use default folder** to go back to `Pictures\Long Screenshots`.
-- **Open screenshots folder** and the "saved to" notification follow the chosen folder.
+- For umas used as a parent, the Inspiration tab continues with an "Inspiration History" list below the sparks. The capture now stops when it reaches that section, and the image ends after the last spark group, followed by the Close button. Other screens are unchanged.
+- New replay test built from a real Inspiration tab with history.
 
 Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one. See the README for first-time setup.
 

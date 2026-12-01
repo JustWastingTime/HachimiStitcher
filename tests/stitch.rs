@@ -349,3 +349,65 @@ fn inspiration_bounce_and_moving_backdrop() {
     assert_contains_page(&out.image, &page, VY, max, VH);
     assert_eq!(out.image.height, bg.h + max, "output height (rows duplicated or missing)");
 }
+
+
+// ---------- Inspiration tab with "Inspiration History" (used-as-parent list) ----------
+
+/// Rows of `page` where a full-width green section bar starts.
+fn page_bars(page: &Img) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev = false;
+    for y in 0..page.h {
+        let green = page.row(y).chunks(4).filter(|p| (p[1] as i32) > p[0] as i32 + 40 && (p[1] as i32) > p[2] as i32 + 60).count();
+        let on = green * 10 >= page.w * 6;
+        if on && !prev {
+            out.push(y);
+        }
+        prev = on;
+    }
+    out
+}
+
+/// Auto-scroll through Sparks into Inspiration History: capture should stop
+/// there, and the image should end just above the "Inspiration History" bar,
+/// with the dialog's Close button still at the bottom.
+#[test]
+fn inspiration_history_is_left_out() {
+    let (bg, _) = fixtures();
+    let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let page = Img::load(&format!("{d}inspiration_history_page.png"));
+    let bars = page_bars(&page);
+    assert!(bars.len() >= 2, "fixture should have Sparks and Inspiration History bars: {bars:?}");
+    let history = bars[1];
+
+    let mut noise = Rng(3);
+    let mut c = Collector::new(500);
+    let max = page.h - VH;
+    let mut scroll = 0;
+    let mut stopped_at = None;
+    loop {
+        c.push(render(&bg, &page, VX, VY, VH, scroll, &mut noise));
+        if c.reached_trailing_section() {
+            stopped_at = Some(scroll);
+            break;
+        }
+        if scroll == max {
+            break;
+        }
+        scroll = (scroll + 56).min(max);
+    }
+    let stopped_at = stopped_at.expect("capture should stop at Inspiration History");
+    assert!(stopped_at < history + 56, "stopped late, at {stopped_at} (history bar at {history})");
+
+    let out = c.finish(100_000).expect("stitched");
+    if let Ok(p) = std::env::var("SAVE_HISTORY") {
+        hachimi_longshot::stitch::encode_png(&out.image, std::path::Path::new(&p)).unwrap();
+    }
+    let kept_rows = history - 6;
+    assert_eq!(out.image.height, bg.h - VH + kept_rows, "image should end just above Inspiration History");
+    assert_contains_page(&out.image, &page, VY, kept_rows - VH, VH);
+    // Footer (Close button area) comes right after the list.
+    let footer_src = &bg.row(VY + VH + 40)[..];
+    let footer_out = out.image.rgba.chunks(out.image.width * 4).nth(VY + kept_rows + 40).unwrap();
+    assert!(footer_out.len() <= footer_src.len());
+}

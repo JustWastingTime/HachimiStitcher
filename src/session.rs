@@ -75,6 +75,12 @@ impl Session {
                                         st.stop_requested.store(true, Ordering::SeqCst);
                                     }
                                 }
+                                if !stopped && collector.reached_trailing_section() {
+                                    // Inspiration tab: everything after "Inspiration History" is left out anyway.
+                                    st.say("Reached Inspiration History, stopping there.");
+                                    stopped = true;
+                                    st.stop_requested.store(true, Ordering::SeqCst);
+                                }
                                 st.kept.store(collector.kept_count(), Ordering::SeqCst);
                             }
                             st.in_flight.fetch_sub(1, Ordering::SeqCst);

@@ -54,11 +54,16 @@ Details:
 - **Inspiration tab:** for umas used as a parent, the list continues with an *Inspiration History*
   section. The capture stops when it reaches that section and the image ends after the last spark group.
 - **Open screenshots folder** opens the output folder.
-- Hotkeys in game: **F9** takes a screenshot the same way as the button, from wherever the mouse points
-  (press again to stop early). **F8** starts and stops a capture where you scroll yourself.
-- **Settings**: save folder, scroll point, wheel notches per step, wait time per step, manual capture
-  interval. The save folder accepts any path, including variables like `%USERPROFILE%\Desktop`; leave it
-  empty (or click **Use default folder**) for `Pictures\Long Screenshots`. The folder is created if needed.
+- Hotkeys in game (defaults): **F9** takes a screenshot the same way as the button, from wherever the
+  mouse points (press again to stop early). **F8** starts and stops a capture where you scroll yourself.
+- **Settings** is a collapsible section with three parts:
+  - **Keybinds:** click **Change** next to an action and press the new key (Esc cancels). Binding a key
+    already used by the other action swaps them. Hachimi's own menu key can't be used. **Reset to F8 / F9**
+    restores the defaults.
+  - **Save folder:** any path, including variables like `%USERPROFILE%\Desktop`. Leave it empty (or click
+    **Use default folder**) for `Pictures\Long Screenshots`. The folder is created if needed.
+  - **Scrolling:** scroll point, wheel notches per step, wait time per step, manual capture interval.
+- All settings are saved in `longshot.cfg` and remembered between sessions.
 
 ## How it works
 

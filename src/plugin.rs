@@ -15,8 +15,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_F8,
-    VK_F9, VK_RIGHT,
+    GetAsyncKeyState, GetKeyNameTextW, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MAPVK_VK_TO_VSC,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_ESCAPE, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, PostMessageW, SetCursorPos, WM_KEYDOWN, WM_KEYUP,
@@ -30,6 +30,7 @@ use crate::session::Session;
 type GetApiFn = extern "C" fn(name: *const c_char) -> *mut c_void;
 type UiFn = unsafe extern "C" fn(ui: *mut c_void, text: *const c_char) -> bool;
 type MenuSectionCb = extern "C" fn(ui: *mut c_void, userdata: *mut c_void);
+type UiCb = extern "C" fn(ui: *mut c_void, userdata: *mut c_void);
 type PresentCb = unsafe extern "C" fn(swapchain: *mut c_void, userdata: *mut c_void);
 
 #[repr(i32)]
@@ -49,9 +50,16 @@ struct Api {
     small: UiFn,
     button: UiFn,
     separator: unsafe extern "C" fn(ui: *mut c_void) -> bool,
-    checkbox: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut bool) -> bool,
     slider_u32: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut u32, min: u32, max: u32) -> bool,
     text_edit: unsafe extern "C" fn(ui: *mut c_void, buffer: *mut c_char, buffer_len: usize) -> bool,
+    collapsing: unsafe extern "C" fn(
+        ui: *mut c_void,
+        id: *const c_char,
+        text: *const c_char,
+        default_open: bool,
+        cb: Option<UiCb>,
+        userdata: *mut c_void,
+    ) -> bool,
 }
 
 static API: OnceLock<Api> = OnceLock::new();
@@ -86,9 +94,9 @@ unsafe fn load_api(g: GetApiFn) -> Option<Api> {
         small: sym!(g, c"gui_ui_small"),
         button: sym!(g, c"gui_ui_button"),
         separator: sym!(g, c"gui_ui_separator"),
-        checkbox: sym!(g, c"gui_ui_checkbox"),
         slider_u32: sym!(g, c"gui_ui_slider_u32"),
         text_edit: sym!(g, c"gui_ui_text_edit_singleline"),
+        collapsing: sym!(g, c"gui_ui_collapsing_header"),
     })
 }
 
@@ -171,7 +179,7 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, _version: i32) -> InitResul
         st.settings = Settings::load();
         st.dir_bufs[0] = to_buf(&st.settings.save_dir);
     }
-    log_info("Long screenshot plugin loaded. F8: manual capture, F9: auto-scroll capture.");
+    log_info("Long screenshot plugin loaded.");
     InitResult::Ok
 }
 
@@ -187,7 +195,12 @@ struct Settings {
     manual_interval_ms: u32,
     /// Save folder; empty means the default (Pictures\Long Screenshots).
     save_dir: String,
+    /// Hotkeys as Windows virtual-key codes: [manual capture, auto-scroll screenshot]. 0 = none.
+    keys: [u16; 2],
 }
+
+const DEFAULT_KEYS: [u16; 2] = [0x77 /* F8 */, 0x78 /* F9 */];
+const KEY_ACTIONS: [&str; 2] = ["Manual capture (you scroll)", "Take screenshot (auto-scroll)"];
 
 const DIR_BUF_LEN: usize = 520;
 
@@ -213,6 +226,7 @@ impl Default for Settings {
             settle_ms: 400,
             manual_interval_ms: 120,
             save_dir: String::new(),
+            keys: DEFAULT_KEYS,
         }
     }
 }
@@ -234,6 +248,8 @@ impl Settings {
                     "wheel_notches" => s.wheel_notches = v.parse().unwrap_or(s.wheel_notches).clamp(1, 10),
                     "settle_ms" => s.settle_ms = v.parse().unwrap_or(s.settle_ms).clamp(100, 2000),
                     "save_dir" => s.save_dir = v.to_string(),
+                    "manual_key" => s.keys[0] = v.parse().unwrap_or(s.keys[0]),
+                    "auto_key" => s.keys[1] = v.parse().unwrap_or(s.keys[1]),
                     "manual_interval_ms" => {
                         s.manual_interval_ms = v.parse().unwrap_or(s.manual_interval_ms).clamp(50, 1000)
                     }
@@ -246,12 +262,14 @@ impl Settings {
 
     fn save(&self) {
         let text = format!(
-            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nsave_dir={}\n",
+            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nmanual_key={}\nauto_key={}\nsave_dir={}\n",
             self.scroll_x_pct,
             self.scroll_y_pct,
             self.wheel_notches,
             self.settle_ms,
             self.manual_interval_ms,
+            self.keys[0],
+            self.keys[1],
             self.save_dir.replace(['\r', '\n'], "")
         );
         let _ = std::fs::write(Self::path(), text);
@@ -286,7 +304,10 @@ struct State {
     error_shown: bool,
     /// Game window seen in the last present call.
     hwnd: isize,
-    show_settings: bool,
+    /// Hotkey slot waiting for a new key press, if any.
+    rebinding: Option<usize>,
+    /// Key states when rebinding started, so only a fresh press counts.
+    rebind_prev: Option<[bool; 256]>,
     /// Text box contents for the save folder (two, so "Use default" can reset the box).
     dir_bufs: [[u8; DIR_BUF_LEN]; 2],
     dir_idx: usize,
@@ -300,11 +321,13 @@ static STATE: Mutex<State> = Mutex::new(State {
         settle_ms: 400,
         manual_interval_ms: 120,
         save_dir: String::new(),
+        keys: DEFAULT_KEYS,
     },
+    rebinding: None,
+    rebind_prev: None,
     dir_bufs: [[0; DIR_BUF_LEN]; 2],
     dir_idx: 0,
     hwnd: 0,
-    show_settings: false,
     mode: Mode::Idle,
     session: None,
     grabber: Grabber::new(),
@@ -352,11 +375,17 @@ impl State {
         let now = Instant::now();
         self.mode = match kind {
             Kind::Manual => {
-                notify("Long screenshot: scroll down now. Press F8 again to finish.");
+                notify(&format!(
+                    "Long screenshot: scroll down now. Press {} again to finish.",
+                    key_name(self.settings.keys[0])
+                ));
                 Mode::Manual { next_grab: now }
             }
             Kind::Auto => {
-                notify("Taking long screenshot: auto-scrolling to the end of the list. Press F9 to stop early.");
+                notify(&format!(
+                    "Taking long screenshot: auto-scrolling to the end of the list. Press {} to stop early.",
+                    key_name(self.settings.keys[1])
+                ));
                 Mode::Auto { next_step: now, steps: 0, awaiting: false }
             }
         };
@@ -466,8 +495,12 @@ impl State {
 
     fn poll_hotkeys(&mut self, hwnd: HWND) {
         let focused = unsafe { GetForegroundWindow() } == hwnd;
-        for (i, key) in [VK_F8, VK_F9].into_iter().enumerate() {
-            let down = focused && key_down(key);
+        if self.rebinding.is_some() {
+            self.poll_rebind(focused);
+            return;
+        }
+        for (i, key) in self.settings.keys.into_iter().enumerate() {
+            let down = focused && key != 0 && key_down(VIRTUAL_KEY(key));
             let pressed = down && !self.keys_down[i];
             self.keys_down[i] = down;
             if !pressed {
@@ -481,6 +514,71 @@ impl State {
             }
         }
     }
+}
+
+impl State {
+    fn start_rebind(&mut self, slot: usize) {
+        self.rebinding = Some(slot);
+        self.rebind_prev = None;
+    }
+
+    /// Wait for a fresh key press and bind it. Esc cancels.
+    fn poll_rebind(&mut self, focused: bool) {
+        let Some(slot) = self.rebinding else { return };
+        let mut now = [false; 256];
+        if focused {
+            for vk in 0x08..0xFFu16 {
+                now[vk as usize] = key_down(VIRTUAL_KEY(vk));
+            }
+        }
+        let Some(prev) = self.rebind_prev.replace(now) else { return };
+        let Some(vk) = (0x08..0xFFu16).find(|&vk| now[vk as usize] && !prev[vk as usize] && bindable(vk)) else {
+            return;
+        };
+        self.rebinding = None;
+        if vk == VK_ESCAPE.0 {
+            return;
+        }
+        if vk == menu_toggle_key() {
+            notify(&format!("{} opens the Hachimi menu, pick another key.", key_name(vk)));
+            return;
+        }
+        let other = 1 - slot;
+        if self.settings.keys[other] == vk {
+            // Swap, so both actions stay bound.
+            self.settings.keys[other] = self.settings.keys[slot];
+        }
+        self.settings.keys[slot] = vk;
+        self.settings.save();
+        // Don't treat the key that was just bound as a hotkey press.
+        self.keys_down[slot] = true;
+    }
+}
+
+/// Keys that make sense as hotkeys: no mouse buttons and no bare Shift/Ctrl/Alt/Win.
+fn bindable(vk: u16) -> bool {
+    !matches!(vk, 0x01..=0x07 | 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// Readable name of a virtual-key code, e.g. "F9", "Num 5", "Page Up".
+fn key_name(vk: u16) -> String {
+    if vk == 0 {
+        return "(none)".into();
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return format!("F{}", vk - 0x6F);
+    }
+    unsafe {
+        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC);
+        let extended = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x6F | 0x90 | 0xA3 | 0xA5);
+        let lparam = ((scan as i32) << 16) | if extended { 1 << 24 } else { 0 };
+        let mut buf = [0u16; 64];
+        let n = GetKeyNameTextW(lparam, &mut buf);
+        if scan != 0 && n > 0 {
+            return String::from_utf16_lossy(&buf[..n as usize]);
+        }
+    }
+    format!("Key 0x{vk:02X}")
 }
 
 fn cursor_pos() -> Option<(i32, i32)> {
@@ -608,18 +706,51 @@ unsafe fn draw_menu(ui: *mut c_void) {
         open_folder(&output_dir(&st.settings));
     }
 
-    let mut show = st.show_settings;
-    (a.checkbox)(ui, c"Settings".as_ptr(), &mut show);
-    st.show_settings = show;
-    if show {
+    let ud = &mut *st as *mut State as *mut c_void;
+    (a.collapsing)(ui, c"longshot_settings".as_ptr(), c"Settings".as_ptr(), false, Some(settings_body), ud);
+    (a.separator)(ui);
+}
+
+extern "C" fn settings_body(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let a = api();
+        (a.collapsing)(ui, c"longshot_keybinds".as_ptr(), c"Keybinds".as_ptr(), true, Some(keybinds_body), ud);
+        (a.collapsing)(ui, c"longshot_save".as_ptr(), c"Save folder".as_ptr(), true, Some(save_folder_body), ud);
+        (a.collapsing)(ui, c"longshot_scroll".as_ptr(), c"Scrolling".as_ptr(), false, Some(scrolling_body), ud);
+    }));
+}
+
+extern "C" fn keybinds_body(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let a = api();
+        let st = &mut *(ud as *mut State);
+        for slot in 0..2 {
+            (a.label)(ui, cs(&format!("{}: {}", KEY_ACTIONS[slot], key_name(st.settings.keys[slot]))).as_ptr());
+            if st.rebinding == Some(slot) {
+                (a.small)(ui, c"Press the new key now... (Esc to cancel)".as_ptr());
+                if (a.button)(ui, c"Cancel".as_ptr()) {
+                    st.rebinding = None;
+                }
+            } else if st.rebinding.is_none() && (a.button)(ui, c"Change".as_ptr()) {
+                st.start_rebind(slot);
+            }
+        }
+        if st.settings.keys != DEFAULT_KEYS && (a.button)(ui, c"Reset to F8 / F9".as_ptr()) {
+            st.settings.keys = DEFAULT_KEYS;
+            st.rebinding = None;
+            st.settings.save();
+        }
+        (a.small)(ui, c"Hotkeys work in game while this menu is closed. Press the screenshot key again to stop early.".as_ptr());
+    }));
+}
+
+extern "C" fn save_folder_body(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let a = api();
+        let st = &mut *(ud as *mut State);
         let mut s = st.settings.clone();
         let mut changed = false;
-        changed |= (a.slider_u32)(ui, c"Scroll point X (% of window)".as_ptr(), &mut s.scroll_x_pct, 1, 99);
-        changed |= (a.slider_u32)(ui, c"Scroll point Y (% of window)".as_ptr(), &mut s.scroll_y_pct, 1, 99);
-        changed |= (a.slider_u32)(ui, c"Wheel notches per step".as_ptr(), &mut s.wheel_notches, 1, 10);
-        changed |= (a.slider_u32)(ui, c"Wait after each step (ms)".as_ptr(), &mut s.settle_ms, 100, 2000);
-        changed |= (a.slider_u32)(ui, c"Manual capture interval (ms)".as_ptr(), &mut s.manual_interval_ms, 50, 1000);
-        (a.label)(ui, c"Save folder (leave empty for Pictures\\Long Screenshots):".as_ptr());
+        (a.label)(ui, c"Leave empty for Pictures\\Long Screenshots.".as_ptr());
         // Hachimi keys the text box's state on the buffer's address, so edit the
         // buffer in place (it lives in the static state and never moves).
         let idx = st.dir_idx;
@@ -640,14 +771,24 @@ unsafe fn draw_menu(ui: *mut c_void) {
             s.save();
             st.settings = s;
         }
-        (a.small)(
-            ui,
-            cs(&format!(
-                "Hotkeys in game: F9 = take screenshot (auto-scroll from where the mouse points), F8 = start/stop capture while you scroll yourself. Saved to {}",
-                output_dir(&st.settings).display()
-            ))
-            .as_ptr(),
-        );
-    }
-    (a.separator)(ui);
+        (a.small)(ui, cs(&format!("Saving to {}", output_dir(&st.settings).display())).as_ptr());
+    }));
+}
+
+extern "C" fn scrolling_body(ui: *mut c_void, ud: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let a = api();
+        let st = &mut *(ud as *mut State);
+        let mut s = st.settings.clone();
+        let mut changed = false;
+        changed |= (a.slider_u32)(ui, c"Scroll point X (% of window)".as_ptr(), &mut s.scroll_x_pct, 1, 99);
+        changed |= (a.slider_u32)(ui, c"Scroll point Y (% of window)".as_ptr(), &mut s.scroll_y_pct, 1, 99);
+        changed |= (a.slider_u32)(ui, c"Wheel notches per step".as_ptr(), &mut s.wheel_notches, 1, 10);
+        changed |= (a.slider_u32)(ui, c"Wait after each step (ms)".as_ptr(), &mut s.settle_ms, 100, 2000);
+        changed |= (a.slider_u32)(ui, c"Manual capture interval (ms)".as_ptr(), &mut s.manual_interval_ms, 50, 1000);
+        if changed {
+            s.save();
+            st.settings = s;
+        }
+    }));
 }

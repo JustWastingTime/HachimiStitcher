@@ -1,7 +1,8 @@
-Leaves out Inspiration History on the Inspiration tab.
+Custom keybinds and a tidier Settings section.
 
-- For umas used as a parent, the Inspiration tab continues with an "Inspiration History" list below the sparks. The capture now stops when it reaches that section, and the image ends after the last spark group, followed by the Close button. Other screens are unchanged.
-- New replay test built from a real Inspiration tab with history.
+- **Settings** is now a collapsible section (instead of a checkbox), split into **Keybinds**, **Save folder** and **Scrolling**.
+- **Keybinds:** click **Change** next to "Take screenshot (auto-scroll)" or "Manual capture" and press the new key; Esc cancels. Binding a key that the other action already uses swaps them. Hachimi's menu key is refused. **Reset to F8 / F9** restores the defaults. Keybinds are remembered between sessions.
+- Notifications now name your chosen keys.
 
 Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one. See the README for first-time setup.
 

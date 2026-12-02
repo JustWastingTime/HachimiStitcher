@@ -24,7 +24,8 @@ or the game's developers.
   (`SendInput`), only while the game window is focused. To close Hachimi's menu it posts Hachimi's own
   menu key, which Hachimi handles itself and doesn't pass to the game. The F8 manual mode sends no input.
 - **Files it writes:** `longshot.cfg` (settings) in Hachimi's folder, and PNGs in
-  `%USERPROFILE%\Pictures\Long Screenshots` or the save folder you pick in Settings.
+  `%USERPROFILE%\Pictures\Long Screenshots` or the save folder you pick in Settings. It also puts a copy
+  of the image on the Windows clipboard (can be turned off).
 
 ## Install
 
@@ -60,8 +61,11 @@ Details:
   - **Keybinds:** click **Change** next to an action and press the new key (Esc cancels). Binding a key
     already used by the other action swaps them. Hachimi's own menu key can't be used. **Reset to F8 / F9**
     restores the defaults.
-  - **Save folder:** any path, including variables like `%USERPROFILE%\Desktop`. Leave it empty (or click
-    **Use default folder**) for `Pictures\Long Screenshots`. The folder is created if needed.
+  - **Saving:** **Also copy the screenshot to the clipboard** (on by default) puts each saved image on the
+    clipboard so you can paste it straight into Discord, Paint and so on. It's copied as both PNG and
+    bitmap, so apps that only take one of them still work. The save folder can be any path, including
+    variables like `%USERPROFILE%\Desktop`. Leave it empty (or click **Use default folder**) for
+    `Pictures\Long Screenshots`. The folder is created if needed.
   - **Scrolling:** scroll point, wheel notches per step, wait time per step, manual capture interval.
 - All settings are saved in `longshot.cfg` and remembered between sessions.
 

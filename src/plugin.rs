@@ -50,6 +50,7 @@ struct Api {
     small: UiFn,
     button: UiFn,
     separator: unsafe extern "C" fn(ui: *mut c_void) -> bool,
+    checkbox: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut bool) -> bool,
     slider_u32: unsafe extern "C" fn(ui: *mut c_void, text: *const c_char, value: *mut u32, min: u32, max: u32) -> bool,
     text_edit: unsafe extern "C" fn(ui: *mut c_void, buffer: *mut c_char, buffer_len: usize) -> bool,
     collapsing: unsafe extern "C" fn(
@@ -94,6 +95,7 @@ unsafe fn load_api(g: GetApiFn) -> Option<Api> {
         small: sym!(g, c"gui_ui_small"),
         button: sym!(g, c"gui_ui_button"),
         separator: sym!(g, c"gui_ui_separator"),
+        checkbox: sym!(g, c"gui_ui_checkbox"),
         slider_u32: sym!(g, c"gui_ui_slider_u32"),
         text_edit: sym!(g, c"gui_ui_text_edit_singleline"),
         collapsing: sym!(g, c"gui_ui_collapsing_header"),
@@ -195,6 +197,8 @@ struct Settings {
     manual_interval_ms: u32,
     /// Save folder; empty means the default (Pictures\Long Screenshots).
     save_dir: String,
+    /// Also copy each saved screenshot to the clipboard.
+    copy_to_clipboard: bool,
     /// Hotkeys as Windows virtual-key codes: [manual capture, auto-scroll screenshot]. 0 = none.
     keys: [u16; 2],
 }
@@ -226,6 +230,7 @@ impl Default for Settings {
             settle_ms: 400,
             manual_interval_ms: 120,
             save_dir: String::new(),
+            copy_to_clipboard: true,
             keys: DEFAULT_KEYS,
         }
     }
@@ -248,6 +253,7 @@ impl Settings {
                     "wheel_notches" => s.wheel_notches = v.parse().unwrap_or(s.wheel_notches).clamp(1, 10),
                     "settle_ms" => s.settle_ms = v.parse().unwrap_or(s.settle_ms).clamp(100, 2000),
                     "save_dir" => s.save_dir = v.to_string(),
+                    "copy_to_clipboard" => s.copy_to_clipboard = v != "false",
                     "manual_key" => s.keys[0] = v.parse().unwrap_or(s.keys[0]),
                     "auto_key" => s.keys[1] = v.parse().unwrap_or(s.keys[1]),
                     "manual_interval_ms" => {
@@ -262,7 +268,7 @@ impl Settings {
 
     fn save(&self) {
         let text = format!(
-            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nmanual_key={}\nauto_key={}\nsave_dir={}\n",
+            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nmanual_key={}\nauto_key={}\ncopy_to_clipboard={}\nsave_dir={}\n",
             self.scroll_x_pct,
             self.scroll_y_pct,
             self.wheel_notches,
@@ -270,6 +276,7 @@ impl Settings {
             self.manual_interval_ms,
             self.keys[0],
             self.keys[1],
+            self.copy_to_clipboard,
             self.save_dir.replace(['\r', '\n'], "")
         );
         let _ = std::fs::write(Self::path(), text);
@@ -321,6 +328,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         settle_ms: 400,
         manual_interval_ms: 120,
         save_dir: String::new(),
+        copy_to_clipboard: true,
         keys: DEFAULT_KEYS,
     },
     rebinding: None,
@@ -371,7 +379,12 @@ impl State {
             }
         }
         let out = output_dir(&self.settings);
-        self.session = Some(Session::start(out, timestamp()));
+        let after_save: Option<crate::session::AfterSave> = self.settings.copy_to_clipboard.then(|| {
+            Box::new(|img: &crate::stitch::Frame, path: &std::path::Path| {
+                crate::clipboard::copy_image(img, path).map(|()| " Copied to clipboard.".to_string())
+            }) as crate::session::AfterSave
+        });
+        self.session = Some(Session::start(out, timestamp(), after_save));
         let now = Instant::now();
         self.mode = match kind {
             Kind::Manual => {
@@ -715,7 +728,7 @@ extern "C" fn settings_body(ui: *mut c_void, ud: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         let a = api();
         (a.collapsing)(ui, c"longshot_keybinds".as_ptr(), c"Keybinds".as_ptr(), true, Some(keybinds_body), ud);
-        (a.collapsing)(ui, c"longshot_save".as_ptr(), c"Save folder".as_ptr(), true, Some(save_folder_body), ud);
+        (a.collapsing)(ui, c"longshot_save".as_ptr(), c"Saving".as_ptr(), true, Some(save_folder_body), ud);
         (a.collapsing)(ui, c"longshot_scroll".as_ptr(), c"Scrolling".as_ptr(), false, Some(scrolling_body), ud);
     }));
 }
@@ -750,7 +763,10 @@ extern "C" fn save_folder_body(ui: *mut c_void, ud: *mut c_void) {
         let st = &mut *(ud as *mut State);
         let mut s = st.settings.clone();
         let mut changed = false;
-        (a.label)(ui, c"Leave empty for Pictures\\Long Screenshots.".as_ptr());
+        if (a.checkbox)(ui, c"Also copy the screenshot to the clipboard".as_ptr(), &mut s.copy_to_clipboard) {
+            changed = true;
+        }
+        (a.label)(ui, c"Save folder (leave empty for Pictures\\Long Screenshots):".as_ptr());
         // Hachimi keys the text box's state on the buffer's address, so edit the
         // buffer in place (it lives in the static state and never moves).
         let idx = st.dir_idx;

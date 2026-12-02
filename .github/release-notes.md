@@ -1,8 +1,9 @@
-Custom keybinds and a tidier Settings section.
+Copy screenshots to the clipboard.
 
-- **Settings** is now a collapsible section (instead of a checkbox), split into **Keybinds**, **Save folder** and **Scrolling**.
-- **Keybinds:** click **Change** next to "Take screenshot (auto-scroll)" or "Manual capture" and press the new key; Esc cancels. Binding a key that the other action already uses swaps them. Hachimi's menu key is refused. **Reset to F8 / F9** restores the defaults. Keybinds are remembered between sessions.
-- Notifications now name your chosen keys.
+- Every saved screenshot is now also copied to the Windows clipboard, so you can paste it right away (Discord, Paint, etc.). The notification says when it was copied.
+- Turn it off in **Settings → Saving** with **Also copy the screenshot to the clipboard**. It's on by default and remembered between sessions.
+- The image goes on the clipboard as both PNG and bitmap, so apps that only accept one of them still work. The PNG file is still saved as before.
+- The **Save folder** part of Settings is now called **Saving**.
 
 Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one. See the README for first-time setup.
 

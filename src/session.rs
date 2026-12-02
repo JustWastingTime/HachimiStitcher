@@ -1,6 +1,6 @@
 //! A capture session: frames go to a worker thread that collects and stitches them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -38,13 +38,18 @@ impl Status {
     }
 }
 
+/// Hook run after a screenshot is saved: (image, saved PNG path) -> Ok(note) or Err(reason).
+pub type AfterSave = Box<dyn Fn(&Frame, &Path) -> Result<String, String> + Send>;
+
 pub struct Session {
     tx: Option<SyncSender<Msg>>,
     pub status: Arc<Status>,
 }
 
 impl Session {
-    pub fn start(out_dir: PathBuf, file_stem: String) -> Self {
+    /// `after_save` runs on the worker after the PNG is written (e.g. copy to
+    /// clipboard); its error, if any, is reported to the user.
+    pub fn start(out_dir: PathBuf, file_stem: String, after_save: Option<AfterSave>) -> Self {
         let (tx, rx) = sync_channel::<Msg>(2);
         let status = Arc::new(Status::default());
         let st = status.clone();
@@ -87,7 +92,7 @@ impl Session {
                         }
                         Ok(Msg::Finish) => {
                             st.say("Stitching...");
-                            finish(collector, &out_dir, &file_stem, &st);
+                            finish(collector, &out_dir, &file_stem, &st, after_save.as_ref());
                             break;
                         }
                         // Sender dropped without Finish: cancelled.
@@ -127,7 +132,7 @@ impl Session {
     }
 }
 
-fn finish(collector: Collector, out_dir: &PathBuf, stem: &str, st: &Status) {
+fn finish(collector: Collector, out_dir: &PathBuf, stem: &str, st: &Status, after_save: Option<&AfterSave>) {
     let Some(result) = collector.finish(MAX_HEIGHT) else {
         st.say("No frames were captured, so nothing was saved.");
         return;
@@ -151,6 +156,12 @@ fn finish(collector: Collector, out_dir: &PathBuf, stem: &str, st: &Status) {
             };
             if result.truncated {
                 msg.push_str(&format!(" (cut at {MAX_HEIGHT} px)"));
+            }
+            if let Some(hook) = after_save {
+                match hook(&result.image, &path) {
+                    Ok(note) => msg.push_str(&note),
+                    Err(e) => msg.push_str(&format!(" Couldn't copy it to the clipboard: {e}.")),
+                }
             }
             st.say(msg);
         }

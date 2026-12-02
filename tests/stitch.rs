@@ -411,3 +411,19 @@ fn inspiration_history_is_left_out() {
     let footer_out = out.image.rgba.chunks(out.image.width * 4).nth(VY + kept_rows + 40).unwrap();
     assert!(footer_out.len() <= footer_src.len());
 }
+
+/// Clipboard bitmap: 40-byte header, bottom row first, BGRA pixels.
+#[test]
+fn clipboard_dib_layout() {
+    // 2x2: top row red, green; bottom row blue, white.
+    let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    let dib = hachimi_longshot::stitch::dib_bytes(&Frame::new(2, 2, rgba));
+    assert_eq!(dib.len(), 40 + 16);
+    let u32_at = |i: usize| u32::from_le_bytes(dib[i..i + 4].try_into().unwrap());
+    assert_eq!((u32_at(0), u32_at(4), u32_at(8)), (40, 2, 2));
+    assert_eq!(u32::from_le_bytes(dib[12..16].try_into().unwrap()), 1 | (32 << 16)); // planes, bit count
+    // First stored row is the bottom row: blue then white, as BGRA.
+    assert_eq!(&dib[40..48], &[255, 0, 0, 255, 255, 255, 255, 255]);
+    // Then the top row: red, green.
+    assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 255, 0, 255]);
+}

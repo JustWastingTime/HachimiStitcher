@@ -792,3 +792,20 @@ pub fn encode_png(frame: &Frame, path: &std::path::Path) -> Result<(), String> {
     writer.write_image_data(&frame.rgba).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+/// 32-bit bottom-up Windows DIB (BITMAPINFOHEADER + BGRA rows), as used by
+/// the clipboard's CF_DIB format.
+pub fn dib_bytes(img: &Frame) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    let mut out = Vec::with_capacity(40 + w * h * 4);
+    let header: [u32; 10] = [40, w as u32, h as u32, 1 | (32 << 16), 0, (w * h * 4) as u32, 2835, 2835, 0, 0];
+    for v in header {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for y in (0..h).rev() {
+        for px in img.rgba[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+        }
+    }
+    out
+}

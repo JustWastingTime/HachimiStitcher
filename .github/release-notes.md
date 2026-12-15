@@ -1,10 +1,10 @@
-Copy screenshots to the clipboard.
+Effective skill points on Skills tab screenshots.
 
-- Every saved screenshot is now also copied to the Windows clipboard, so you can paste it right away (Discord, Paint, etc.). The notification says when it was copied.
-- Turn it off in **Settings → Saving** with **Also copy the screenshot to the clipboard**. It's on by default and remembered between sessions.
-- The image goes on the clipboard as both PNG and bitmap, so apps that only accept one of them still work. The PNG file is still saved as before.
-- The **Save folder** part of Settings is now called **Saving**.
+- Screenshots of an uma's **Skills** tab now get a header row under the tabs: *Skills ... Effective Skill Points: 4,260*.
+- Effective skill points are what the uma's skills would cost at full price, counting the lower tiers each one builds on: a gold skill includes its white version, a ◎ skill its ○, an evolved skill the skill it came from. Inherited uniques count their cost; the uma's own unique counts 0. Hint discounts aren't applied.
+- Turn it off in **Settings → Saving** with **Add effective skill points to Skills tab screenshots**. It's on by default.
+- If the plugin can't tell which uma is open, the screenshot is still saved, without the header, and the notification says why. The reason is also written to Hachimi's log.
 
 Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one. See the README for first-time setup.
 
-Only reads frames through Hachimi's present callback; adds no hooks. Auto-scroll sends normal mouse-wheel input. Using Hachimi is against the game's ToS, so use at your own risk.
+How it gets the numbers: it reads which veteran the open screen shows, and that veteran's skill ids, through Hachimi's il2cpp API (read-only, no game methods called, no hooks), and reads skill costs from the game's own `master.mdb` (read-only). With the setting off, the plugin only reads frames as before. Auto-scroll sends normal mouse-wheel input. Using Hachimi is against the game's ToS, so use at your own risk.

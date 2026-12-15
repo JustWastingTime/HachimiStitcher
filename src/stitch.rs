@@ -56,7 +56,7 @@ impl Frame {
         Self { width, height, rgba }
     }
 
-    fn row(&self, y: usize) -> &[u8] {
+    pub fn row(&self, y: usize) -> &[u8] {
         let stride = self.width * 4;
         &self.rgba[y * stride..(y + 1) * stride]
     }

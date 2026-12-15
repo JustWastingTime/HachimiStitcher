@@ -41,15 +41,25 @@ impl Status {
 /// Hook run after a screenshot is saved: (image, saved PNG path) -> Ok(note) or Err(reason).
 pub type AfterSave = Box<dyn Fn(&Frame, &Path) -> Result<String, String> + Send>;
 
+/// Hook run on the stitched image before it is saved: may change the image,
+/// and returns a note for the user (empty for none).
+pub type BeforeSave = Box<dyn Fn(&mut Frame) -> String + Send>;
+
 pub struct Session {
     tx: Option<SyncSender<Msg>>,
     pub status: Arc<Status>,
 }
 
 impl Session {
-    /// `after_save` runs on the worker after the PNG is written (e.g. copy to
-    /// clipboard); its error, if any, is reported to the user.
-    pub fn start(out_dir: PathBuf, file_stem: String, after_save: Option<AfterSave>) -> Self {
+    /// `before_save` runs on the worker on the stitched image (e.g. add the
+    /// effective SP header). `after_save` runs after the PNG is written (e.g.
+    /// copy to clipboard); its error, if any, is reported to the user.
+    pub fn start(
+        out_dir: PathBuf,
+        file_stem: String,
+        before_save: Option<BeforeSave>,
+        after_save: Option<AfterSave>,
+    ) -> Self {
         let (tx, rx) = sync_channel::<Msg>(2);
         let status = Arc::new(Status::default());
         let st = status.clone();
@@ -92,7 +102,7 @@ impl Session {
                         }
                         Ok(Msg::Finish) => {
                             st.say("Stitching...");
-                            finish(collector, &out_dir, &file_stem, &st, after_save.as_ref());
+                            finish(collector, &out_dir, &file_stem, &st, before_save.as_ref(), after_save.as_ref());
                             break;
                         }
                         // Sender dropped without Finish: cancelled.
@@ -132,11 +142,19 @@ impl Session {
     }
 }
 
-fn finish(collector: Collector, out_dir: &PathBuf, stem: &str, st: &Status, after_save: Option<&AfterSave>) {
-    let Some(result) = collector.finish(MAX_HEIGHT) else {
+fn finish(
+    collector: Collector,
+    out_dir: &PathBuf,
+    stem: &str,
+    st: &Status,
+    before_save: Option<&BeforeSave>,
+    after_save: Option<&AfterSave>,
+) {
+    let Some(mut result) = collector.finish(MAX_HEIGHT) else {
         st.say("No frames were captured, so nothing was saved.");
         return;
     };
+    let note = before_save.map(|hook| hook(&mut result.image)).unwrap_or_default();
     if let Err(e) = std::fs::create_dir_all(out_dir) {
         st.say(format!("Could not create {}: {e}", out_dir.display()));
         return;
@@ -157,6 +175,7 @@ fn finish(collector: Collector, out_dir: &PathBuf, stem: &str, st: &Status, afte
             if result.truncated {
                 msg.push_str(&format!(" (cut at {MAX_HEIGHT} px)"));
             }
+            msg.push_str(&note);
             if let Some(hook) = after_save {
                 match hook(&result.image, &path) {
                     Ok(note) => msg.push_str(&note),

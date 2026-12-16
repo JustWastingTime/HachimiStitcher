@@ -107,6 +107,10 @@ fn cs(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap()
 }
 
+pub(crate) fn log(msg: &str) {
+    log_info(msg)
+}
+
 fn log_info(msg: &str) {
     unsafe { (api().log)(3, c"longshot".as_ptr(), cs(msg).as_ptr()) }
 }

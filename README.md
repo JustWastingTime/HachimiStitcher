@@ -22,7 +22,9 @@ or the game's developers.
 - **Effective skill points read game data, read-only.** For the header on Skills tab screenshots (on by
   default, can be turned off), it asks Unity for the open UI components, reads which veteran the open
   screen holds and that veteran's skill ids through Hachimi's il2cpp API, and reads skill costs from the
-  game's `master.mdb` file (opened read-only). It calls no game methods and changes nothing. Turn the
+  game's `master.mdb` file (opened read-only). If the screen doesn't hold the veteran directly, it
+  matches the stats and rank score shown on screen against your veteran list. The only game method it
+  calls is the data manager's `Instance` getter, and it changes nothing. Turn the
   setting off and the plugin goes back to only reading frames.
 - **Auto-scroll sends normal mouse input.** Scrolling uses ordinary Windows mouse-wheel input
   (`SendInput`), only while the game window is focused. To close Hachimi's menu it posts Hachimi's own

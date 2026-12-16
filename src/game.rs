@@ -8,10 +8,15 @@
 //! 2. Their fields are checked, by type, for a
 //!    `Gallop.WorkTrainedCharaData.TrainedCharaData`: the veteran an open
 //!    screen is showing. One level of nesting is followed too.
-//! 3. That veteran's `acquiredSkillArray` gives the skill ids.
+//! 3. If no screen holds one that way, the numbers shown on screen (texts of
+//!    the same components) are matched against every veteran on the account
+//!    (`WorkDataManager.trainedCharaData.dataDic`): the one whose five stats
+//!    and rank score are all on screen.
+//! 4. That veteran's `acquiredSkillArray` gives the skill ids.
 //!
-//! No hooks are installed, no game methods are called and nothing is written.
-//! Field values are copied out with `il2cpp_field_get_value`.
+//! No hooks are installed and nothing is written. Field values are copied out
+//! with `il2cpp_field_get_value`; the only game method called is
+//! `WorkDataManager`'s `Instance` getter, through Hachimi.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -35,6 +40,7 @@ struct Hachimi {
     get_main_thread: unsafe extern "C" fn() -> Ptr,
     schedule_on_thread: unsafe extern "C" fn(Ptr, unsafe extern "C" fn()),
     get_data_path: unsafe extern "C" fn() -> *const c_char,
+    get_singleton: unsafe extern "C" fn(Ptr) -> Ptr,
 }
 
 /// il2cpp exports from the game, resolved through Hachimi.
@@ -50,6 +56,9 @@ struct Il2cpp {
     class_is_valuetype: unsafe extern "C" fn(Ptr) -> bool,
     class_get_type: unsafe extern "C" fn(Ptr) -> Ptr,
     type_get_object: unsafe extern "C" fn(Ptr) -> Ptr,
+    class_get_element_class: unsafe extern "C" fn(Ptr) -> Ptr,
+    class_value_size: unsafe extern "C" fn(Ptr, *mut u32) -> i32,
+    field_get_offset: unsafe extern "C" fn(Ptr) -> i32,
 }
 
 static HACHIMI: OnceLock<Hachimi> = OnceLock::new();
@@ -74,6 +83,7 @@ pub fn init(get_api: GetApiFn) -> bool {
                 get_main_thread: load(get_api, c"il2cpp_get_main_thread")?,
                 schedule_on_thread: load(get_api, c"il2cpp_schedule_on_thread")?,
                 get_data_path: load(get_api, c"hachimi_get_data_path")?,
+                get_singleton: load(get_api, c"il2cpp_get_singleton_like_instance")?,
             })
         })()
     };
@@ -107,6 +117,9 @@ fn il2cpp() -> Option<&'static Il2cpp> {
                 class_is_valuetype: std::mem::transmute(sym(c"il2cpp_class_is_valuetype")?),
                 class_get_type: std::mem::transmute(sym(c"il2cpp_class_get_type")?),
                 type_get_object: std::mem::transmute(sym(c"il2cpp_type_get_object")?),
+                class_get_element_class: std::mem::transmute(sym(c"il2cpp_class_get_element_class")?),
+                class_value_size: std::mem::transmute(sym(c"il2cpp_class_value_size")?),
+                field_get_offset: std::mem::transmute(sym(c"il2cpp_field_get_offset")?),
             })
         })
         .as_ref()
@@ -260,12 +273,17 @@ impl Walker<'_> {
     }
 
     /// Veterans referenced by `obj` directly, or one object further when `nested`.
-    unsafe fn find_in(&mut self, obj: Ptr, nested: bool, out: &mut Vec<(Ptr, String)>) {
+    /// Also collects the component's displayed text (`m_Text` / `m_text`).
+    unsafe fn find_in(&mut self, obj: Ptr, nested: bool, out: &mut Vec<(Ptr, String)>, texts: &mut Vec<String>) {
         let klass = class_of(obj);
         let owner = class_name(self.il, klass);
         let fields = self.ref_fields(klass).to_vec();
         for f in fields {
-            if f.class == self.target {
+            if !nested && (f.name == "m_Text" || f.name == "m_text") {
+                if let Some(t) = read_string(self.read_ref(obj, f.field)) {
+                    texts.push(t);
+                }
+            } else if f.class == self.target {
                 let v = self.read_ref(obj, f.field);
                 if !v.is_null() {
                     out.push((v, format!("{owner}.{}", f.name)));
@@ -318,6 +336,124 @@ unsafe fn read_obscured_int(h: &Hachimi, obj: Ptr, name: &str) -> Option<i32> {
     Some(hidden ^ key)
 }
 
+/// A managed `System.String` (64-bit layout: length at 0x10, UTF-16 at 0x14).
+unsafe fn read_string(s: Ptr) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    let len = *(s.byte_add(0x10) as *const i32);
+    if !(1..=4096).contains(&len) {
+        return None;
+    }
+    let chars = std::slice::from_raw_parts(s.byte_add(0x14) as *const u16, len as usize);
+    Some(String::from_utf16_lossy(chars))
+}
+
+/// Values of a `Dictionary<int, T>` with a reference-typed `T`.
+unsafe fn dict_values(h: &Hachimi, il: &Il2cpp, dict: Ptr) -> Vec<Ptr> {
+    let read_ref = |obj: Ptr, name: &str| -> Ptr {
+        let Some(f) = field(h, obj, name) else { return std::ptr::null_mut() };
+        let mut buf = [0u8; 64];
+        (h.get_field_value)(obj, f, buf.as_mut_ptr().cast());
+        buf.as_ptr().cast::<Ptr>().read_unaligned()
+    };
+    let entries = ["entries", "_entries"].iter().map(|n| read_ref(dict, n)).find(|p| !p.is_null());
+    let Some(entries) = entries else { return Vec::new() };
+    let count = ["count", "_count"]
+        .iter()
+        .find_map(|n| {
+            let f = field(h, dict, n)?;
+            let mut v = 0i32;
+            (h.get_field_value)(dict, f, (&raw mut v).cast());
+            Some(v)
+        })
+        .unwrap_or(0);
+    let element = (il.class_get_element_class)(class_of(entries));
+    if element.is_null() {
+        return Vec::new();
+    }
+    let mut align = 0u32;
+    let stride = (il.class_value_size)(element, &mut align);
+    let offset = |name: &CStr| {
+        let f = (h.get_field_from_name)(element, name.as_ptr());
+        if f.is_null() {
+            return None;
+        }
+        // Offsets are reported from the start of a boxed object (16-byte header).
+        usize::try_from((il.field_get_offset)(f) - 0x10).ok()
+    };
+    let (Ok(stride), Some(hash_at), Some(value_at)) = (usize::try_from(stride), offset(c"hashCode"), offset(c"value"))
+    else {
+        return Vec::new();
+    };
+    if stride < 16 || value_at + 8 > stride {
+        return Vec::new();
+    }
+    let capacity = *(entries.byte_add(0x18) as *const usize);
+    let used = usize::try_from(count).unwrap_or(0).min(capacity).min(10_000);
+    let base = entries.byte_add(0x20) as *const u8;
+    (0..used)
+        .filter_map(|i| {
+            let slot = base.add(i * stride);
+            let hash = *(slot.add(hash_at) as *const i32);
+            let value = *(slot.add(value_at) as *const Ptr);
+            (hash >= 0 && !value.is_null()).then_some(value)
+        })
+        .collect()
+}
+
+/// Pick the veteran whose stats and rank score are all on screen.
+unsafe fn match_on_screen(h: &Hachimi, il: &Il2cpp, texts: &[String]) -> Result<Ptr, String> {
+    let shown = crate::skill_sp::numbers_in(texts);
+    let gallop = (h.get_assembly_image)(c"umamusume.dll".as_ptr());
+    let wdm_class = (h.get_class)(gallop, c"Gallop".as_ptr(), c"WorkDataManager".as_ptr());
+    if wdm_class.is_null() {
+        return Err("the game's data manager wasn't found".into());
+    }
+    let wdm = (h.get_singleton)(wdm_class);
+    if wdm.is_null() {
+        return Err("the game's data manager isn't loaded".into());
+    }
+    let read_ref = |obj: Ptr, name: &str| -> Ptr {
+        let Some(f) = field(h, obj, name) else { return std::ptr::null_mut() };
+        let mut buf = [0u8; 64];
+        (h.get_field_value)(obj, f, buf.as_mut_ptr().cast());
+        buf.as_ptr().cast::<Ptr>().read_unaligned()
+    };
+    let work = read_ref(wdm, "trainedCharaData");
+    if work.is_null() {
+        return Err("the veteran list isn't loaded".into());
+    }
+    let mut vets = dict_values(h, il, read_ref(work, "dataDic"));
+    vets.sort();
+    vets.dedup();
+    let stat = |v: Ptr, name: &str| read_obscured_int(h, v, name).map(i64::from);
+    let matches: Vec<Ptr> = vets
+        .iter()
+        .copied()
+        .filter(|&v| {
+            ["speed", "stamina", "power", "guts", "wiz", "rankScore"]
+                .iter()
+                .all(|n| stat(v, n).is_some_and(|x| x > 0 && shown.contains(&x)))
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(*one),
+        [] => {
+            let mut sample: Vec<i64> = shown.iter().copied().filter(|&n| n >= 100).collect();
+            sample.sort_unstable();
+            sample.truncate(40);
+            crate::plugin::log(&format!("Numbers on screen: {sample:?}"));
+            Err(format!(
+                "none of {} veterans matches the stats on screen ({} texts read)",
+                vets.len(),
+                texts.len()
+            ))
+        }
+        _ => Err(format!("{} veterans match the stats on screen", matches.len())),
+    }
+}
+
 /// Elements of a reference-typed managed array (64-bit layout).
 unsafe fn array_items(array: Ptr) -> Vec<Ptr> {
     if array.is_null() {
@@ -365,16 +501,28 @@ fn lookup() -> Result<Viewed, String> {
 
         let mut w = Walker { il, h, target, fields: HashMap::new() };
         let mut found = Vec::new();
+        let mut texts = Vec::new();
         for &o in &objects {
-            w.find_in(o, false, &mut found);
+            w.find_in(o, false, &mut found, &mut texts);
         }
         if found.is_empty() {
+            let mut none = Vec::new();
             for &o in &objects {
-                w.find_in(o, true, &mut found);
+                w.find_in(o, true, &mut found, &mut none);
             }
         }
-        let tcd = pick(&found)?;
-        let source = found.iter().find(|(p, _)| *p == tcd).map(|(_, s)| s.clone()).unwrap_or_default();
+        let (tcd, source) = match pick(&found) {
+            Ok(tcd) => {
+                let source = found.iter().find(|(p, _)| *p == tcd).map(|(_, s)| s.clone()).unwrap_or_default();
+                (tcd, source)
+            }
+            Err(e) if found.is_empty() => {
+                log_screen_classes(il, &objects);
+                let tcd = match_on_screen(h, il, &texts).map_err(|e2| format!("{e}; {e2}"))?;
+                (tcd, "veteran list, matched by the stats on screen".to_string())
+            }
+            Err(e) => return Err(e),
+        };
 
         let skills = field(h, tcd, "acquiredSkillArray").ok_or("the veteran has no skill list")?;
         let mut buf = [0u8; 64];
@@ -390,6 +538,23 @@ fn lookup() -> Result<Viewed, String> {
         }
         Ok(Viewed { skill_ids, source, master_mdb })
     }
+}
+
+/// For finding the details screen's class later: log the active components
+/// whose class name looks related.
+unsafe fn log_screen_classes(il: &Il2cpp, objects: &[Ptr]) {
+    let mut names: Vec<String> = objects
+        .iter()
+        .map(|&o| class_name(il, class_of(o)))
+        .filter(|n| {
+            let l = n.to_lowercase();
+            ["detail", "trained", "chara", "skill"].iter().any(|k| l.contains(k))
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names.truncate(60);
+    crate::plugin::log(&format!("Screen components ({} active): {}", objects.len(), names.join(", ")));
 }
 
 /// Choose the veteran the screen shows among everything found.

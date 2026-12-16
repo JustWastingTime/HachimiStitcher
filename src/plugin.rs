@@ -1,8 +1,9 @@
 //! Hachimi plugin entry point, menu UI and capture state machine (Windows).
 //!
-//! Uses only these Hachimi APIs: log, menu section + basic widgets,
-//! notifications, data path, and the present callback. No interceptor hooks,
-//! no il2cpp calls, no game memory reads or writes.
+//! Uses these Hachimi APIs: log, menu section + basic widgets, notifications,
+//! data path and the present callback, plus read-only il2cpp lookups for the
+//! effective skill points header (see `game.rs`). No interceptor hooks and
+//! no writes to game memory.
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -168,6 +169,9 @@ pub extern "C" fn hachimi_init_v3(get_api: GetApiFn, _version: i32) -> InitResul
         return InitResult::Error;
     };
     let _ = API.set(a);
+    if !crate::game::init(get_api) {
+        log_info("Some il2cpp functions are missing; effective skill points are disabled.");
+    }
     let api = api();
     unsafe {
         if !(api.register_present)(Some(on_present), std::ptr::null_mut()) {
@@ -201,6 +205,8 @@ struct Settings {
     copy_to_clipboard: bool,
     /// Hotkeys as Windows virtual-key codes: [manual capture, auto-scroll screenshot]. 0 = none.
     keys: [u16; 2],
+    /// Add "Effective Skill Points" to screenshots of an uma's Skills tab.
+    sp_header: bool,
 }
 
 const DEFAULT_KEYS: [u16; 2] = [0x77 /* F8 */, 0x78 /* F9 */];
@@ -232,6 +238,7 @@ impl Default for Settings {
             save_dir: String::new(),
             copy_to_clipboard: true,
             keys: DEFAULT_KEYS,
+            sp_header: true,
         }
     }
 }
@@ -254,6 +261,7 @@ impl Settings {
                     "settle_ms" => s.settle_ms = v.parse().unwrap_or(s.settle_ms).clamp(100, 2000),
                     "save_dir" => s.save_dir = v.to_string(),
                     "copy_to_clipboard" => s.copy_to_clipboard = v != "false",
+                    "sp_header" => s.sp_header = v != "false",
                     "manual_key" => s.keys[0] = v.parse().unwrap_or(s.keys[0]),
                     "auto_key" => s.keys[1] = v.parse().unwrap_or(s.keys[1]),
                     "manual_interval_ms" => {
@@ -268,7 +276,7 @@ impl Settings {
 
     fn save(&self) {
         let text = format!(
-            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nmanual_key={}\nauto_key={}\ncopy_to_clipboard={}\nsave_dir={}\n",
+            "scroll_x_pct={}\nscroll_y_pct={}\nwheel_notches={}\nsettle_ms={}\nmanual_interval_ms={}\nmanual_key={}\nauto_key={}\ncopy_to_clipboard={}\nsp_header={}\nsave_dir={}\n",
             self.scroll_x_pct,
             self.scroll_y_pct,
             self.wheel_notches,
@@ -277,6 +285,7 @@ impl Settings {
             self.keys[0],
             self.keys[1],
             self.copy_to_clipboard,
+            self.sp_header,
             self.save_dir.replace(['\r', '\n'], "")
         );
         let _ = std::fs::write(Self::path(), text);
@@ -330,6 +339,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         save_dir: String::new(),
         copy_to_clipboard: true,
         keys: DEFAULT_KEYS,
+        sp_header: true,
     },
     rebinding: None,
     rebind_prev: None,
@@ -384,7 +394,13 @@ impl State {
                 crate::clipboard::copy_image(img, path).map(|()| " Copied to clipboard.".to_string())
             }) as crate::session::AfterSave
         });
-        self.session = Some(Session::start(out, timestamp(), after_save));
+        let before_save: Option<crate::session::BeforeSave> = self.settings.sp_header.then(|| {
+            // Look the uma up now, while its screen is open; the answer is
+            // collected when the image is ready.
+            crate::game::request();
+            Box::new(add_effective_sp) as crate::session::BeforeSave
+        });
+        self.session = Some(Session::start(out, timestamp(), before_save, after_save));
         let now = Instant::now();
         self.mode = match kind {
             Kind::Manual => {
@@ -672,6 +688,52 @@ fn send_wheel(notches: u32, hwnd: HWND) {
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
 }
 
+// ---------------------------------------------------------------- effective SP
+
+/// Skill costs from master.mdb, loaded once.
+static SKILLS: Mutex<Option<(PathBuf, std::sync::Arc<crate::skill_sp::SkillTable>)>> = Mutex::new(None);
+
+fn skill_table(path: &std::path::Path) -> Result<std::sync::Arc<crate::skill_sp::SkillTable>, String> {
+    let mut cached = SKILLS.lock().unwrap();
+    if let Some((p, t)) = &*cached {
+        if p == path {
+            return Ok(t.clone());
+        }
+    }
+    let t = std::sync::Arc::new(crate::skill_sp::SkillTable::load(path)?);
+    log_info(&format!("Loaded {} skills from {}", t.len(), path.display()));
+    *cached = Some((path.to_path_buf(), t.clone()));
+    Ok(t)
+}
+
+/// Runs on the worker before saving: adds the header when the image shows an
+/// uma's Skills tab. Returns a note for the save message.
+fn add_effective_sp(img: &mut crate::stitch::Frame) -> String {
+    if crate::header::find_skills_tab(img).is_none() {
+        return String::new();
+    }
+    let result = crate::game::wait_result(Duration::from_secs(3)).and_then(|viewed| {
+        let table = skill_table(&viewed.master_mdb)?;
+        let (total, unknown) = table.total(&viewed.skill_ids);
+        log_info(&format!(
+            "Effective SP {total} from {} skills ({unknown} unknown), found at {}",
+            viewed.skill_ids.len(),
+            viewed.source
+        ));
+        let out = crate::header::add_sp_header(img, &crate::skill_sp::thousands(total))
+            .ok_or_else(|| "couldn't place the header".to_string())?;
+        *img = out;
+        Ok(total)
+    });
+    match result {
+        Ok(total) => format!(" Effective skill points: {}.", crate::skill_sp::thousands(total)),
+        Err(e) => {
+            log_info(&format!("Effective SP not added: {e}"));
+            format!(" Couldn't add effective skill points: {e}.")
+        }
+    }
+}
+
 // ---------------------------------------------------------------- callbacks
 
 unsafe extern "C" fn on_present(swapchain: *mut c_void, _userdata: *mut c_void) {
@@ -764,6 +826,9 @@ extern "C" fn save_folder_body(ui: *mut c_void, ud: *mut c_void) {
         let mut s = st.settings.clone();
         let mut changed = false;
         if (a.checkbox)(ui, c"Also copy the screenshot to the clipboard".as_ptr(), &mut s.copy_to_clipboard) {
+            changed = true;
+        }
+        if (a.checkbox)(ui, c"Add effective skill points to Skills tab screenshots".as_ptr(), &mut s.sp_header) {
             changed = true;
         }
         (a.label)(ui, c"Save folder (leave empty for Pictures\\Long Screenshots):".as_ptr());

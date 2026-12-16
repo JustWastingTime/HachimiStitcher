@@ -17,12 +17,18 @@ or the game's developers.
 - **Only reads frames.** Hachimi already hooks DirectX `Present` to draw its own menu, and it lets plugins
   register a callback there. This plugin uses that callback to copy the finished frame, the same way a
   screen recorder would.
-- **Adds no hooks.** It installs no hooks of its own, never calls game (il2cpp) code, and never reads or
-  writes game memory or game files. Hachimi's menu is drawn after the callback, so it never shows up in
-  captures.
+- **Adds no hooks.** It installs no hooks of its own and never writes game memory or game files.
+  Hachimi's menu is drawn after the callback, so it never shows up in captures.
+- **Effective skill points read game data, read-only.** For the header on Skills tab screenshots (on by
+  default, can be turned off), it asks Unity for the open UI components, reads which veteran the open
+  screen holds and that veteran's skill ids through Hachimi's il2cpp API, and reads skill costs from the
+  game's `master.mdb` file (opened read-only). It calls no game methods and changes nothing. Turn the
+  setting off and the plugin goes back to only reading frames.
 - **Auto-scroll sends normal mouse input.** Scrolling uses ordinary Windows mouse-wheel input
   (`SendInput`), only while the game window is focused. To close Hachimi's menu it posts Hachimi's own
   menu key, which Hachimi handles itself and doesn't pass to the game. The F8 manual mode sends no input.
+- **Files it reads:** the game's `master.mdb` (skill costs, read-only), only for the effective skill
+  points header.
 - **Files it writes:** `longshot.cfg` (settings) in Hachimi's folder, and PNGs in
   `%USERPROFILE%\Pictures\Long Screenshots` or the save folder you pick in Settings. It also puts a copy
   of the image on the Windows clipboard (can be turned off).
@@ -54,6 +60,14 @@ Details:
 - If nothing scrolls (or the screen has no list), a normal single screenshot is saved instead.
 - **Inspiration tab:** for umas used as a parent, the list continues with an *Inspiration History*
   section. The capture stops when it reaches that section and the image ends after the last spark group.
+- **Effective skill points:** on an uma's details screen with the **Skills** tab open, the screenshot gets
+  a header row between the tabs and the skill list: *Skills ... Effective Skill Points: 4,260*. That's
+  what the uma's skills would cost at full price (no hint discounts), counting the lower tiers each skill
+  builds on: a gold skill counts its white version too (Professor of Curvature = Corner Adept ○ +
+  Professor of Curvature), a ◎ skill counts its ○, an evolved skill counts the skill it evolved from,
+  inherited uniques count their cost and the uma's own unique counts 0. Other screens are left alone.
+  If the plugin can't tell which uma is open, the screenshot is saved without the header and the
+  notification says why.
 - **Open screenshots folder** opens the output folder.
 - Hotkeys in game (defaults): **F9** takes a screenshot the same way as the button, from wherever the
   mouse points (press again to stop early). **F8** starts and stops a capture where you scroll yourself.
@@ -61,7 +75,8 @@ Details:
   - **Keybinds:** click **Change** next to an action and press the new key (Esc cancels). Binding a key
     already used by the other action swaps them. Hachimi's own menu key can't be used. **Reset to F8 / F9**
     restores the defaults.
-  - **Saving:** **Also copy the screenshot to the clipboard** (on by default) puts each saved image on the
+  - **Saving:** **Add effective skill points to Skills tab screenshots** (on by default) turns the header
+    on or off. **Also copy the screenshot to the clipboard** (on by default) puts each saved image on the
     clipboard so you can paste it straight into Discord, Paint and so on. It's copied as both PNG and
     bitmap, so apps that only take one of them still work. The save folder can be any path, including
     variables like `%USERPROFILE%\Desktop`. Leave it empty (or click **Use default folder**) for
@@ -92,6 +107,7 @@ Details:
 - Windows (Direct3D 11) only. Hachimi's present callback doesn't exist on Android.
 - Animated content inside the list may look slightly different where frames meet.
 - Sideways-scrolling lists aren't supported.
+- The effective skill points header is in English and uses base costs from the installed game data.
 
 ## Build
 
@@ -112,7 +128,9 @@ The DLL ends up in `target/<target>/release/hachimi_longshot.dll`.
 cargo test --release
 ```
 
-The stitching tests run on any OS. They replay real game screens (`tests/data`) scrolled in wheel steps,
+The stitching, effective SP and header tests run on any OS. The SP test rebuilds the skill chains of a
+real uma and checks the total against another tool's number (4,260).
+The stitching tests They replay real game screens (`tests/data`) scrolled in wheel steps,
 uneven manual steps and with a bounce, plus race results with an animated banner and the Inspiration tab
 with an animated Close button, an end-of-list bounce with a moving backdrop, and an Inspiration tab
 that continues into Inspiration History. Every list row of
@@ -122,6 +140,9 @@ the output is checked against the real list.
 
 - **Hachimi Edge** by kairusds and contributors, which provides the plugin API this builds on. Its
   README asks people not to link to it from public sites, so it's credited here by name only.
+
+- **Rounded M+ 1c** font (Latin subset) by the Rounded M+ Project Authors, used for the header text,
+  under the [SIL Open Font License 1.1](assets/OFL-mplus-rounded.txt).
 
 ## License
 

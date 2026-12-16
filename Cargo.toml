@@ -1,8 +1,8 @@
 [package]
 name = "hachimi-longshot"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
-description = "Long (scrolling) screenshot plugin for Hachimi Edge. Reads finished frames only; installs no hooks."
+description = "Long (scrolling) screenshot plugin for Hachimi Edge. Reads finished frames; installs no hooks."
 repository = "https://github.com/JustWastingTime/HachimiStitcher"
 license = "GPL-3.0-or-later"
 
@@ -10,7 +10,9 @@ license = "GPL-3.0-or-later"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ab_glyph = "0.2"
 png = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "0.62"
@@ -39,6 +41,9 @@ strip = true
 # Stitching is heavy; keep it fast in test builds too.
 [profile.dev]
 opt-level = 2
+
+[dev-dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.62"

@@ -455,12 +455,14 @@ unsafe fn match_on_screen(h: &Hachimi, il: &Il2cpp, texts: &[String]) -> Result<
 }
 
 /// Elements of a reference-typed managed array (64-bit layout).
-unsafe fn array_items(array: Ptr) -> Vec<Ptr> {
+/// Arrays longer than `max` are treated as unreadable and give nothing.
+unsafe fn array_items(array: Ptr, max: usize) -> Vec<Ptr> {
     if array.is_null() {
         return Vec::new();
     }
     let len = *(array.byte_add(0x18) as *const usize);
-    if len > 1000 {
+    if len > max {
+        crate::plugin::log(&format!("Skipped an array of {len} items (limit {max})"));
         return Vec::new();
     }
     let base = array.byte_add(0x20) as *const Ptr;
@@ -497,7 +499,8 @@ fn lookup() -> Result<Viewed, String> {
         }
         let find: unsafe extern "C" fn(Ptr, bool) -> Ptr = std::mem::transmute(find);
         let type_obj = (il.type_get_object)((il.class_get_type)(mono));
-        let objects = array_items(find(type_obj, false));
+        // A busy screen has thousands of active components.
+        let objects = array_items(find(type_obj, false), 200_000);
 
         let mut w = Walker { il, h, target, fields: HashMap::new() };
         let mut found = Vec::new();
@@ -528,7 +531,7 @@ fn lookup() -> Result<Viewed, String> {
         let mut buf = [0u8; 64];
         (h.get_field_value)(tcd, skills, buf.as_mut_ptr().cast());
         let arr = buf.as_ptr().cast::<Ptr>().read_unaligned();
-        let skill_ids: Vec<i32> = array_items(arr)
+        let skill_ids: Vec<i32> = array_items(arr, 1000)
             .into_iter()
             .filter_map(|s| read_obscured_int(h, s, "masterId"))
             .filter(|&id| id > 0)

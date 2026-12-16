@@ -1,10 +1,9 @@
-Effective skill points on Skills tab screenshots.
+Fix: effective skill points missing on some uma details screens.
 
-- Screenshots of an uma's **Skills** tab now get a header row under the tabs: *Skills ... Effective Skill Points: 4,260*.
-- Effective skill points are what the uma's skills would cost at full price, counting the lower tiers each one builds on: a gold skill includes its white version, a ◎ skill its ○, an evolved skill the skill it came from. Inherited uniques count their cost; the uma's own unique counts 0. Hint discounts aren't applied.
-- Turn it off in **Settings → Saving** with **Add effective skill points to Skills tab screenshots**. It's on by default.
-- If the plugin can't tell which uma is open, the screenshot is still saved, without the header, and the notification says why. The reason is also written to Hachimi's log.
+- On some details screens (for example right after finishing a career) the plugin couldn't tell which uma was open, so the header was left out with "no uma details screen is open".
+- It now falls back to matching the stats and rank score shown on screen against your veteran list, and adds the header from that uma's skills.
+- If it still can't tell, Hachimi's log lists the screen's components and the numbers it saw, to help fix it.
 
-Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one. See the README for first-time setup.
+Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one.
 
-How it gets the numbers: it reads which veteran the open screen shows, and that veteran's skill ids, through Hachimi's il2cpp API (read-only, no game methods called, no hooks), and reads skill costs from the game's own `master.mdb` (read-only). With the setting off, the plugin only reads frames as before. Auto-scroll sends normal mouse-wheel input. Using Hachimi is against the game's ToS, so use at your own risk.
+Reads game data read-only (no hooks, no writes); the only game method called is the data manager's Instance getter. Turn the header off in Settings → Saving to go back to only reading frames. Using Hachimi is against the game's ToS, so use at your own risk.

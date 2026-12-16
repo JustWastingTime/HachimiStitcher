@@ -1,6 +1,6 @@
 //! Effective skill points, checked against another tool's number for a real uma.
 
-use hachimi_longshot::skill_sp::{thousands, SkillTable};
+use hachimi_longshot::skill_sp::{numbers_in, thousands, SkillTable};
 
 /// (id, group_id, rarity, grade_value, need_skill_point) for the skills in
 /// the reference screenshot and their chains, as in the game's master.mdb
@@ -161,4 +161,17 @@ fn thousands_separator() {
     assert_eq!(thousands(999), "999");
     assert_eq!(thousands(1000), "1,000");
     assert_eq!(thousands(1234567), "1,234,567");
+}
+
+#[test]
+fn numbers_on_screen() {
+    let texts: Vec<String> = ["22,402", "1349", "Lvl 3", "Speed", "A+ 981", "1,132 / 1,200", "Sprint F"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let n = numbers_in(&texts);
+    for x in [22402, 1349, 3, 981, 1132, 1200] {
+        assert!(n.contains(&x), "{x} missing from {n:?}");
+    }
+    assert!(!n.contains(&22) && !n.contains(&402));
 }

@@ -157,6 +157,30 @@ impl SkillTable {
     }
 }
 
+/// Every number shown in the texts, with thousands separators removed.
+pub fn numbers_in(texts: &[String]) -> std::collections::HashSet<i64> {
+    let mut out = std::collections::HashSet::new();
+    for t in texts {
+        let mut cur = String::new();
+        let chars: Vec<char> = t.chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            let sep = c == ',' && !cur.is_empty() && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+            if c.is_ascii_digit() {
+                cur.push(c);
+            } else if !sep {
+                if let Ok(n) = cur.parse() {
+                    out.insert(n);
+                }
+                cur.clear();
+            }
+        }
+        if let Ok(n) = cur.parse() {
+            out.insert(n);
+        }
+    }
+    out
+}
+
 /// 4260 -> "4,260".
 pub fn thousands(n: u32) -> String {
     let s = n.to_string();

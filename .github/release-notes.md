@@ -1,7 +1,6 @@
-Fix: effective skill points still missing (v0.11.1).
+Fix: effective skill points missing when the details screen is opened from the veteran list.
 
-- The screen scan threw away its results whenever more than 1,000 UI components were active, which is normal on the uma details screen. So the plugin saw nothing on screen ("0 texts read") and couldn't add the header. The limit is now high enough for real screens.
-- If a list is ever too long to read, Hachimi's log now says so instead of failing silently.
+- With a veteran list open behind the details screen, the plugin saw every uma in the list ("40 umas are on screen") and gave up. It now picks the one whose stats and rank score are shown on the details screen.
 
 Install: copy `hachimi_longshot.dll` into the game folder, replacing the old one.
 

@@ -402,8 +402,10 @@ unsafe fn dict_values(h: &Hachimi, il: &Il2cpp, dict: Ptr) -> Vec<Ptr> {
         .collect()
 }
 
-/// Pick the veteran whose stats and rank score are all on screen.
-unsafe fn match_on_screen(h: &Hachimi, il: &Il2cpp, texts: &[String]) -> Result<Ptr, String> {
+/// Pick the veteran whose stats and rank score are all on screen, among
+/// `candidates` (veterans found on screen components) and the account's
+/// veteran list.
+unsafe fn match_on_screen(h: &Hachimi, il: &Il2cpp, texts: &[String], candidates: &[Ptr]) -> Result<Ptr, String> {
     let shown = crate::skill_sp::numbers_in(texts);
     let gallop = (h.get_assembly_image)(c"umamusume.dll".as_ptr());
     let wdm_class = (h.get_class)(gallop, c"Gallop".as_ptr(), c"WorkDataManager".as_ptr());
@@ -425,6 +427,7 @@ unsafe fn match_on_screen(h: &Hachimi, il: &Il2cpp, texts: &[String]) -> Result<
         return Err("the veteran list isn't loaded".into());
     }
     let mut vets = dict_values(h, il, read_ref(work, "dataDic"));
+    vets.extend_from_slice(candidates);
     vets.sort();
     vets.dedup();
     let stat = |v: Ptr, name: &str| read_obscured_int(h, v, name).map(i64::from);
@@ -519,12 +522,16 @@ fn lookup() -> Result<Viewed, String> {
                 let source = found.iter().find(|(p, _)| *p == tcd).map(|(_, s)| s.clone()).unwrap_or_default();
                 (tcd, source)
             }
-            Err(e) if found.is_empty() => {
-                log_screen_classes(il, &objects);
-                let tcd = match_on_screen(h, il, &texts).map_err(|e2| format!("{e}; {e2}"))?;
-                (tcd, "veteran list, matched by the stats on screen".to_string())
+            // Nothing held directly, or several (a veteran list behind the
+            // dialog holds one per button): use the numbers on screen.
+            Err(e) => {
+                if found.is_empty() {
+                    log_screen_classes(il, &objects);
+                }
+                let candidates: Vec<Ptr> = found.iter().map(|(p, _)| *p).collect();
+                let tcd = match_on_screen(h, il, &texts, &candidates).map_err(|e2| format!("{e}; {e2}"))?;
+                (tcd, "matched by the stats on screen".to_string())
             }
-            Err(e) => return Err(e),
         };
 
         let skills = field(h, tcd, "acquiredSkillArray").ok_or("the veteran has no skill list")?;
@@ -582,6 +589,9 @@ fn pick(found: &[(Ptr, String)]) -> Result<Ptr, String> {
     if dd.len() == 1 {
         return Ok(dd[0]);
     }
-    let names: Vec<&str> = found.iter().take(12).map(|(_, s)| s.as_str()).collect();
-    Err(format!("{} umas are on screen, couldn't tell which one is open ({})", d.len(), names.join(", ")))
+    let mut names: Vec<&str> = found.iter().map(|(_, s)| s.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    names.truncate(8);
+    Err(format!("{} umas are on screen ({})", d.len(), names.join(", ")))
 }

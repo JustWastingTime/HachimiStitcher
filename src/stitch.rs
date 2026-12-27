@@ -27,6 +27,9 @@ const MOTION_ROW_MATCH: f32 = 5.0;
 const MOTION_DISTINCT: f32 = 6.0;
 /// Minimum height of a section header bar, in rows.
 const BAR_MIN_ROWS: usize = 8;
+/// Maximum height of a section header bar, as a percentage of the list's width.
+/// Bars are about 4%; the green unique spark rows of a Sparks list are 10% or more.
+const BAR_MAX_HEIGHT_PCT: usize = 7;
 /// Bars closer than this (in content rows) are the same bar seen in two frames.
 const BAR_DEDUP: isize = 24;
 /// The first bar must be within this many rows of the top of the list.
@@ -674,10 +677,11 @@ impl Collector {
 
 /// Local rows (inside `rect`) where a full-width green section header bar
 /// starts, like "Sparks" or "Inspiration History". Bars cut by the edge of the
-/// list are ignored.
+/// list are ignored, and so are green list rows (unique sparks), which are
+/// taller than a bar.
 fn section_bars(frame: &Frame, rect: Rect) -> Vec<usize> {
     let width = rect.right - rect.left;
-    let is_bar_row = |y: usize| {
+    let green_pct = |y: usize| {
         let row = &frame.row(y)[rect.left * 4..rect.right * 4];
         let green = row
             .chunks_exact(4)
@@ -686,21 +690,23 @@ fn section_bars(frame: &Frame, rect: Rect) -> Vec<usize> {
                 g > r + 40 && g > b + 60
             })
             .count();
-        green * 10 >= width * 6
+        green * 100 / width
     };
     let mut out = Vec::new();
-    let mut start: Option<usize> = None;
+    // Current green run: its first row, and how many of its rows are mostly green.
+    // The run itself uses a low threshold so that text and stars on a green
+    // list row don't split it into pieces as short as a bar.
+    let mut run: Option<(usize, usize)> = None;
     for y in rect.top..=rect.bottom {
-        let on = y < rect.bottom && is_bar_row(y);
-        match (on, start) {
-            (true, None) => start = Some(y),
-            (false, Some(s)) => {
-                if y - s >= BAR_MIN_ROWS && s > rect.top && y < rect.bottom {
-                    out.push(s - rect.top);
-                }
-                start = None;
+        let pct = if y < rect.bottom { green_pct(y) } else { 0 };
+        if pct >= 20 {
+            let (_, full) = run.get_or_insert((y, 0));
+            *full += (pct >= 60) as usize;
+        } else if let Some((s, full)) = run.take() {
+            let short = (y - s) * 100 <= width * BAR_MAX_HEIGHT_PCT;
+            if full >= BAR_MIN_ROWS && short && s > rect.top && y < rect.bottom {
+                out.push(s - rect.top);
             }
-            _ => {}
         }
     }
     out

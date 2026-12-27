@@ -412,6 +412,41 @@ fn inspiration_history_is_left_out() {
     assert!(footer_out.len() <= footer_src.len());
 }
 
+/// Auto-scroll `page` like the plugin does: `step` rows at a time, stopping
+/// early only if the collector sees a trailing section.
+fn auto_scroll_whole_list(page: &Img, step: usize) {
+    let (bg, _) = fixtures();
+    let max = page.h - VH;
+    let mut noise = Rng(3);
+    let mut c = Collector::new(500);
+    let mut scroll = 0;
+    loop {
+        c.push(render(&bg, page, VX, VY, VH, scroll, &mut noise));
+        assert!(!c.reached_trailing_section(), "step {step}: stopped early at {scroll} of {max}");
+        if scroll == max {
+            break;
+        }
+        scroll = (scroll + step).min(max);
+    }
+    let out = c.finish(100_000).expect("stitched");
+    assert_eq!(out.image.height, bg.h + max, "step {step}: list was cut");
+    assert_contains_page(&out.image, page, VY, max, VH);
+}
+
+/// Single-column Sparks lists: the wide green unique spark is a list row, not
+/// a section header, so the list must not be cut above it. Several step sizes,
+/// so the green row gets clipped by the list's edges at different heights.
+#[test]
+fn sparks_list_with_green_unique_row() {
+    let d = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    for name in ["sparks_page", "sparks_rerolled_page"] {
+        let page = Img::load(&format!("{d}{name}.png"));
+        for step in [7, 23, 56, 90] {
+            auto_scroll_whole_list(&page, step);
+        }
+    }
+}
+
 /// Clipboard bitmap: 40-byte header, bottom row first, BGRA pixels.
 #[test]
 fn clipboard_dib_layout() {
